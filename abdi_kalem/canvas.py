@@ -1,42 +1,86 @@
-"""Abdi Kalem – tam ekran çizim katmanı."""
+"""Abdi Kalem – tam ekran çizim katmanı.
+
+``Canvas`` modları (çizim/fare), araçların fare ve klavye olaylarını ve belge
+komutlarını yönetir. Çizimin kendisi ``render``'da, geçici katmanlar
+``overlays``'te, ekran görüntüsü ``capture``'da, araç çubuğu ve paneller
+``toolbar`` / ``panels`` içindedir.
+"""
 from __future__ import annotations
 
 import math
-import shutil
 import time
-from pathlib import Path
+from typing import NamedTuple
 
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QProcess, QRect, QRectF, QStandardPaths, Qt, QTimer
-from PyQt6.QtGui import (QColor, QCursor, QFontMetricsF, QGuiApplication, QImage, QLinearGradient, QPainter,
-                         QPainterPath, QPen, QPixmap, QRadialGradient, QRegion)
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
+from PyQt6.QtGui import (QColor, QCursor, QFontMetricsF, QGuiApplication, QImage, QPainter, QPen, QPixmap,
+                         QRegion)
 from PyQt6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QWidget
 
-from . import render
+from . import geometry, overlays, render, theme, tools
+from .capture import ScreenCapture
 from .layershell import ANCHOR_ALL, KBD_EXCLUSIVE, KBD_NONE, LAYER_OVERLAY, LayerShell
 from .model import BOARD_NAMES, BOARDS, Shape, Stroke, Text
+from .panels import FLYOUTS, HelpPanel
 from .recognize import recognize
-from .settings import PALETTE, SESSION_FILE, WIDTH_RANGES
-from .toolbar import (ACCENT, SHAPE_TOOLS, BoardFlyout, Bubble, HelpPanel, MoreFlyout, PresentFlyout,
-                      ShapesFlyout, StyleFlyout, Toolbar)
+from .settings import PALETTE, SESSION_FILE
+from .toolbar import Bubble, Toolbar
 
-FREEHAND = ("pen", "highlighter", "smart", "fade")
-FADE_OUT = 0.7          # kaybolan kalem: solma süresi (sn)
-TRAIL_LIFE = 0.55       # lazer izi ömrü (sn)
-HOLD_TO_SHAPE = 0.55    # kalemde bekleyince şekle dönüşme (sn)
-LASER = QColor("#FF2D2D")
-SHOT_TIMEOUT_MS = 10_000  # spectacle bu sürede bitmezse vazgeç
+FRAME_MS = 16                # animasyon karesi (~60 fps)
+AUTOSAVE_MS = 30_000
+HINT_DELAY_MS = 380
+FADE_OUT = 0.7               # kaybolan kalem: solma süresi (sn)
+HOLD_TO_SHAPE = 0.55         # kalemde bu kadar bekleyip bırakınca şekle dönüşür (sn)
+MIN_SHAPE_DRAG = 3           # bundan kısa sürükleme şekil çizmez (px)
+MIN_STROKE_STEP = 1.0        # kalemde yeni nokta için en az hareket (px)
+POPUP_GAP = 10               # panel/ipucu ile düğme arası
+EDGE = 4                     # panellerin ekran kenarına en yakın konumu
+TOOLBAR_BOTTOM_GAP = 28
+BUBBLE_DEFAULT = (24, 0.62)  # sağ kenardan boşluk (px), yükseklik oranı
+DRAW_FRAME_WIDTH = 3         # çizim modunu gösteren ekran çerçevesi
+SPOT_STEP = 15
+CURSOR_MAX_DOT = 72
+CURSOR_MAX_RING = 200
+SHAPE_LABEL_LIFE = 0.9
+
+K = Qt.Key
 
 
-def _k(name: str) -> int:
-    return getattr(Qt.Key, name).value
+def _key(k: Qt.Key) -> int:
+    return k.value
 
 
-TOOL_KEYS = {
-    _k("Key_P"): "pen", _k("Key_H"): "highlighter", _k("Key_S"): "smart", _k("Key_F"): "fade",
-    _k("Key_L"): "laser", _k("Key_R"): "rect", _k("Key_O"): "ellipse", _k("Key_A"): "arrow",
-    _k("Key_Ccedilla"): "line", _k("Key_Udiaeresis"): "triangle", _k("Key_T"): "text",
-    _k("Key_E"): "eraser", _k("Key_M"): "spot",
-}
+class FadingStroke(NamedTuple):
+    item: Stroke
+    released: float
+
+
+def fade_opacity(age: float, hold: float) -> float:
+    """Kaybolan kalem: ``hold`` saniye tam görünür, sonra ``FADE_OUT`` içinde söner."""
+    return 1.0 if age < hold else max(0.0, 1 - (age - hold) / FADE_OUT)
+
+
+def input_region(mode: str, rects) -> QRegion:
+    """Pencerenin fare girdisi alacağı bölge.
+
+    Çizim modunda boş bölge döner; Qt'de boş maske *tüm ekran* demektir.
+    Fare modunda yalnızca arayüz parçaları girdi alır ve bölge asla boş
+    bırakılmaz – yoksa tüm ekran yine girdi alır ve kullanıcı kilitlenir.
+    """
+    if mode == "draw":
+        return QRegion()
+    region = QRegion()
+    for r in rects:
+        region = region.united(QRegion(r))
+    return region if not region.isEmpty() else QRegion(0, 0, 1, 1)
+
+
+def popup_position(size: QSize, anchor: QRect, screen: QSize, gap: int = POPUP_GAP, edge: int = EDGE) -> QPoint:
+    """Paneli ``anchor``'un üstüne ortalar; üstte yer yoksa altına koyar."""
+    x = max(edge, min(screen.width() - size.width() - edge, anchor.center().x() - size.width() // 2))
+    y = anchor.top() - size.height() - gap
+    if y < edge:
+        y = anchor.bottom() + gap
+    return QPoint(x, y)
 
 
 class TextEditor(QPlainTextEdit):
@@ -46,7 +90,7 @@ class TextEditor(QPlainTextEdit):
 
     def __init__(self, canvas, color, size):
         super().__init__(canvas)
-        self.c = canvas
+        self.canvas = canvas
         self.color = color
         self.size_px = size
         self.setFrameShape(QPlainTextEdit.Shape.NoFrame)
@@ -54,47 +98,44 @@ class TextEditor(QPlainTextEdit):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.document().setDocumentMargin(0)
-        self.setViewportMargins(0, 0, 0, 0)
         self.setCursor(Qt.CursorShape.IBeamCursor)
-        self.apply_style()
         self.textChanged.connect(self._fit)
-        self._fit()
+        self.apply_style()
 
     def apply_style(self):
         self.setFont(render.text_font(self.size_px))
         self.setStyleSheet(
-            "QPlainTextEdit { background: rgba(91,140,255,22); border: 1.5px dashed rgba(91,140,255,230);"
+            f"QPlainTextEdit {{ background: rgba{(*theme.ACCENT_RGB, 22)}; border: 1.5px dashed {theme.ACCENT};"
             f" border-radius: 6px; padding: {self.PAD}px; color: {self.color}; }}")
         self._fit()
 
     def text_origin(self) -> QPointF:
-        return QPointF(self.viewport().mapTo(self.c, QPoint(0, 0)))
+        return QPointF(self.viewport().mapTo(self.canvas, QPoint(0, 0)))
 
     def _fit(self):
         fm = QFontMetricsF(self.font())
-        lines = self.toPlainText().split("\n") or [""]
-        w = max(fm.horizontalAdvance(ln) for ln in lines) + self.size_px * 1.2
+        lines = self.toPlainText().split("\n")
+        w = max(fm.horizontalAdvance(line) for line in lines) + self.size_px * 1.2
         h = len(lines) * fm.lineSpacing() + fm.descent()
-        self.resize(int(max(w, self.size_px * 3)) + 2 * self.PAD + 6, int(h) + 2 * self.PAD + 6)
+        frame = 2 * self.PAD + 6
+        self.resize(int(max(w, self.size_px * 3)) + frame, int(h) + frame)
 
     def keyPressEvent(self, e):
-        k = e.key()
-        if k in (_k("Key_Return"), _k("Key_Enter")) and not (e.modifiers() & Qt.KeyboardModifier.ShiftModifier):
-            self.c.commit_text()
-            return
-        if k == _k("Key_Escape"):
-            self.c.cancel_text()
-            return
-        super().keyPressEvent(e)
+        enter = e.key() in (_key(K.Key_Return), _key(K.Key_Enter))
+        if enter and not e.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self.canvas.commit_text()
+        elif e.key() == _key(K.Key_Escape):
+            self.canvas.cancel_text()
+        else:
+            super().keyPressEvent(e)
 
 
 class Canvas(QWidget):
     def __init__(self, settings, doc, log=print):
         super().__init__(None)
-        self.s = settings
+        self.settings = settings
         self.doc = doc
         self.log = log
-        self.doc.board = self.s.get("board", "seffaf") if self.s.get("board") in BOARDS else "seffaf"
         self.setWindowTitle("Abdi Kalem")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMouseTracking(True)
@@ -105,54 +146,72 @@ class Canvas(QWidget):
         self.collapsed = False
         self.drawings_visible = True
         self.curtain_y: float | None = None
-        self.cache: QPixmap | None = None
         self.capture_hidden = False
-        self._board_before_pass = None
-
-        # canlı durum
-        self.live = None
-        self.live_tool = None
-        self.last_move_t = 0.0
-        self.shape_start = self.shape_end = None
-        self.erasing = False
-        self.erase_last = None
-        self.curtain_drag = None
-        self.laser_down = False
-        self.cursor_pos: QPointF | None = None
-        self.fading: list = []      # [öğe, bırakılma zamanı]
-        self.trail: list = []       # (x, y, t)
-        self.toasts: list = []
-        self.text_edit: TextEditor | None = None
-        self._erase_page = None     # silginin başladığı sayfa (geri alma tutarlılığı)
-        self._capturing = False     # ekran görüntüsü sürüyor mu
+        self._cache: QPixmap | None = None
+        self._board_before_pass: str | None = None
         self._hidden_ui: list = []
-        self._shot_proc: QProcess | None = None
+        self._input_pending = False
 
-        self.anim = QTimer(self)
-        self.anim.setInterval(16)
-        self.anim.timeout.connect(self._tick)
-        self.autosave = QTimer(self)
-        self.autosave.setInterval(30_000)
-        self.autosave.timeout.connect(self.save_session)
-        self.autosave.start()
+        # sürmekte olan işlem
+        self._live: list | None = None          # kalem noktaları
+        self._live_tool: str | None = None
+        self._last_move = 0.0
+        self._shape_start: QPointF | None = None
+        self._shape_end: QPointF | None = None
+        self._erasing = False
+        self._erase_page = None                 # silginin başladığı sayfa (geri alma tutarlılığı)
+        self._erase_last: QPointF | None = None
+        self._curtain_drag: float | None = None
+        self._laser_down = False
+        self._cursor_pos: QPointF | None = None
+        self.text_edit: TextEditor | None = None
 
+        # geçici katmanlar
+        self.fading: list[FadingStroke] = []
+        self.trail = overlays.LaserTrail()
+        self.toasts = overlays.Toasts()
+
+        self.capture = ScreenCapture(self)
+        self._anim = self._timer(FRAME_MS, self._tick)
+        self._autosave = self._timer(AUTOSAVE_MS, self.save_session)
+        self._autosave.start()
+        self._hint_timer = self._timer(HINT_DELAY_MS, self._show_hint_now, single=True)
+        self._hint_target = None
         self.hint = QLabel(self)
         self.hint.setObjectName("hint")
         self.hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.hint.hide()
-        self._hint_target = None
-        self.hint_timer = QTimer(self)
-        self.hint_timer.setSingleShot(True)
-        self.hint_timer.setInterval(380)
-        self.hint_timer.timeout.connect(self._show_hint_now)
 
         self.toolbar = Toolbar(self)
         self.bubble = Bubble(self)
         self.help = HelpPanel(self)
-        self.flyouts = {}
-        self._input_pending = False
+        self.flyouts: dict = {}
         for w in (self.toolbar, self.bubble, self.help):
             w.installEventFilter(self)
+
+        self._commands = {
+            "toggle": self.toggle_mode, "draw": lambda: self.set_mode("draw"),
+            "pass": lambda: self.set_mode("pass"), "show": self.expand, "quit": self.quit_app,
+            "undo": self.undo, "clear": self.clear_page,
+        }
+        self._ctrl_keys = {_key(K.Key_Z): self.undo, _key(K.Key_Y): self.redo, _key(K.Key_S): self.screenshot}
+        self._plain_keys = {
+            _key(K.Key_Delete): self.clear_page,
+            _key(K.Key_PageDown): lambda: self.go_page(1),
+            _key(K.Key_PageUp): lambda: self.go_page(-1),
+            _key(K.Key_F1): self.toggle_help, _key(K.Key_Question): self.toggle_help,
+            _key(K.Key_Plus): lambda: self._nudge_width(1), _key(K.Key_Equal): lambda: self._nudge_width(1),
+            _key(K.Key_Asterisk): lambda: self._nudge_width(1),
+            _key(K.Key_Minus): lambda: self._nudge_width(-1), _key(K.Key_Underscore): lambda: self._nudge_width(-1),
+            _key(K.Key_G): self.toggle_visible, _key(K.Key_B): self.cycle_board, _key(K.Key_K): self.toggle_curtain,
+        }
+
+    def _timer(self, interval: int, slot, single: bool = False) -> QTimer:
+        t = QTimer(self)
+        t.setInterval(interval)
+        t.setSingleShot(single)
+        t.timeout.connect(slot)
+        return t
 
     # ================================================================ başlat
     def start(self, mode: str, collapsed: bool):
@@ -164,50 +223,140 @@ class Canvas(QWidget):
             self.layer.set_exclusive_zone(-1)
             self.layer.set_keyboard(KBD_NONE)
             self.resize(screen.size())
-            self.show()
         else:
             self.log("UYARI: layer-shell kullanılamıyor, normal tam ekran pencere açılıyor.")
             self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
                                 | Qt.WindowType.Tool)
             self.setGeometry(screen.geometry())
-            self.show()
-        self.collapsed = collapsed or bool(self.s.get("collapsed"))
+        self.show()
+        self.collapsed = collapsed or self.settings["collapsed"]
         self.toolbar.setVisible(not self.collapsed)
         self.bubble.setVisible(self.collapsed)
         self._place_panels()
         self.set_mode(mode, toast=False)
-        self.toolbar.sync()
 
-    # ============================================================ özellikler
+    # ======================================================== okunan durum
     @property
     def tool(self) -> str:
-        return self.s["tool"]
+        return self.settings["tool"]
 
     @property
     def color(self) -> str:
-        return self.s["color"]
+        return self.settings["color"]
 
-    def width_key(self, tool=None):
-        t = tool or self.tool
-        if t in SHAPE_TOOLS:
-            return "shape"
-        return t if t in WIDTH_RANGES else None
+    @property
+    def fill(self) -> bool:
+        return self.settings["fill"]
 
-    def width_value(self, tool=None):
-        k = self.width_key(tool)
-        return None if k is None else float(self.s["widths"][k])
+    @property
+    def fade_secs(self) -> int:
+        return self.settings["fade_secs"]
+
+    @property
+    def eraser_mode(self) -> str:
+        return self.settings["eraser_mode"]
+
+    @property
+    def hide_in_pass(self) -> bool:
+        return self.settings["hide_in_pass"]
+
+    @property
+    def board(self) -> str:
+        return self.doc.board
+
+    @property
+    def curtain_active(self) -> bool:
+        return self.curtain_y is not None
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self.doc.page.undo)
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self.doc.page.redo)
+
+    @property
+    def page_has_items(self) -> bool:
+        return bool(self.doc.page.items)
+
+    def page_info(self) -> tuple[int, int]:
+        return self.doc.page_info()
+
+    def width_key(self, tool: str | None = None) -> str | None:
+        return tools.tool(tool or self.tool).width_key
+
+    def width_value(self, tool: str | None = None) -> float | None:
+        key = self.width_key(tool)
+        return None if key is None else float(self.settings["widths"][key])
 
     def drawings_shown(self) -> bool:
-        return self.drawings_visible and not (self.mode == "pass" and self.s["hide_in_pass"])
+        return self.drawings_visible and not (self.mode == "pass" and self.hide_in_pass)
+
+    # ====================================================== ayar değiştirme
+    def select_tool(self, tool_id: str, from_toolbar: bool = True):
+        """Aracı seçer. Araç çubuğunda seçili araca yeniden tıklamak ayar panelini açar."""
+        spec = tools.tool(tool_id)
+        if from_toolbar and tool_id == self.tool and self.mode == "draw" and spec.width_key:
+            self.toggle_flyout("style", self.toolbar.tool_buttons.get(tool_id, self.toolbar.color))
+            return
+        self.commit_text()
+        self.settings.set("tool", tool_id)
+        if self.mode != "draw":
+            self.set_mode("draw")
+        self._update_cursor()
+        self._ui_changed()
+        self.update()
+
+    def set_color(self, color: str):
+        self.settings.set("color", color)
+        if self.text_edit:
+            self.text_edit.color = self.color
+            self.text_edit.apply_style()
+        self._update_cursor()
+        self._ui_changed()
+
+    def set_width(self, value: float):
+        key = self.width_key()
+        if key is None:
+            return
+        self.settings.set_width(key, value)
+        if self.text_edit and key == "text":
+            self.text_edit.size_px = self.width_value()
+            self.text_edit.apply_style()
+        self._update_cursor()
+        self._ui_changed()
+
+    def set_fill(self, on: bool):
+        self.settings.set("fill", on)
+
+    def set_fade_secs(self, secs: int):
+        self.settings.set("fade_secs", secs)
+
+    def set_eraser_mode(self, mode: str):
+        self.settings.set("eraser_mode", mode)
+        self._ui_changed()
+
+    def set_hide_in_pass(self, on: bool):
+        self.settings.set("hide_in_pass", on)
+        self.update()
+
+    def _nudge_width(self, sign: int):
+        value = self.width_value()
+        if value is None:
+            return
+        step = 1 if value < 10 else 2 if value < 30 else 4
+        self.set_width(value + sign * step)
+        label = "Yazı boyutu" if self.tool == "text" else "Kalınlık"
+        self.toast(f"{label}: {int(self.width_value())} px")
 
     # =============================================================== modlar
     def toggle_mode(self):
         self.set_mode("pass" if self.mode == "draw" else "draw")
 
-    def set_mode(self, mode: str, toast=True):
+    def set_mode(self, mode: str, toast: bool = True):
         if mode == "pass":
-            self.commit_text()
-            self._cancel_live()
+            self._finish_pending()
             self.close_flyouts()
             self.help.hide()
             self.trail.clear()
@@ -223,8 +372,7 @@ class Canvas(QWidget):
             self.layer.set_keyboard(KBD_EXCLUSIVE if mode == "draw" else KBD_NONE)
         self._apply_input()
         self._update_cursor()
-        self.toolbar.sync()
-        self.bubble.update()
+        self._ui_changed()
         if mode == "draw":
             self.activateWindow()
             self.setFocus()
@@ -232,24 +380,14 @@ class Canvas(QWidget):
         if toast:
             self.toast("Çizim modu" if mode == "draw" else "Fare modu – bilgisayarı kullanabilirsiniz")
 
-    def _ui_widgets(self):
-        ws = [self.toolbar, self.bubble, self.help] + list(self.flyouts.values())
-        return [w for w in ws if w.isVisible()]
+    def _ui_widgets(self) -> list[QWidget]:
+        widgets = [self.toolbar, self.bubble, self.help, *self.flyouts.values()]
+        return [w for w in widgets if w.isVisible()]
 
     def _apply_input(self):
         self._input_pending = False
-        wh = self.windowHandle()
-        if wh is None:
-            return
-        if self.mode == "draw":
-            wh.setMask(QRegion())  # boş maske = tüm ekran girdi alır
-        else:
-            reg = QRegion()
-            for w in self._ui_widgets():
-                reg = reg.united(QRegion(w.geometry()))
-            if reg.isEmpty():
-                reg = QRegion(0, 0, 1, 1)  # asla boş bırakma (boş = tüm ekran)
-            wh.setMask(reg)
+        if self.windowHandle() is not None:
+            self.windowHandle().setMask(input_region(self.mode, [w.geometry() for w in self._ui_widgets()]))
         self.update()
 
     def _schedule_input(self):
@@ -262,221 +400,152 @@ class Canvas(QWidget):
             self._schedule_input()
         return False
 
-    # ============================================================== araçlar
-    def select_tool(self, t: str, from_toolbar=True):
-        if from_toolbar and t == self.tool and self.mode == "draw" and t in FREEHAND + ("text", "eraser"):
-            btn = self.toolbar.tool_btns.get(t)
-            self.toggle_flyout("style", btn or self.toolbar.color)
-            self.toolbar.sync()
-            return
-        self.commit_text()
-        self.s["tool"] = t
-        if t in SHAPE_TOOLS:
-            self.s["last_shape"] = t
-        if self.mode != "draw":
-            self.set_mode("draw")
-        self._update_cursor()
+    def _ui_changed(self):
+        """Durum değişince araç çubuğu, açık paneller ve balon tek yerden güncellenir."""
         self.toolbar.sync()
-        self._refresh_flyouts()
-        self.update()
-
-    def set_color(self, col: str):
-        self.s["color"] = QColor(col).name().upper()
-        if self.text_edit:
-            self.text_edit.color = self.s["color"]
-            self.text_edit.apply_style()
-        self._update_cursor()
-        self.toolbar.color.update()
-
-    def set_width(self, v: float):
-        k = self.width_key()
-        if k is None:
-            return
-        self.s.set_width(k, v)
-        if self.text_edit and k == "text":
-            self.text_edit.size_px = self.s["widths"][k]
-            self.text_edit.apply_style()
-        self._update_cursor()
-        self.toolbar.color.update()
-
-    def _nudge_width(self, sign: int):
-        v = self.width_value()
-        if v is None:
-            return
-        step = 1 if v < 10 else 2 if v < 30 else 4
-        self.set_width(v + sign * step)
-        self.toast(f"{'Yazı boyutu' if self.tool == 'text' else 'Kalınlık'}: {int(self.width_value())} px")
-        self._refresh_flyouts()
+        for fl in self.flyouts.values():
+            if fl.isVisible():
+                fl.refresh()
+        self.bubble.update()
 
     # ================================================================= imleç
     def _update_cursor(self):
         if self.mode != "draw":
             self.setCursor(Qt.CursorShape.ArrowCursor)
             return
-        t = self.tool
-        if t in FREEHAND:
-            w = self.width_value()
-            d = int(max(4, min(w, 72)))
-            size = d + 6
-            pm = QPixmap(size * 2, size * 2)
-            pm.setDevicePixelRatio(2)
-            pm.fill(Qt.GlobalColor.transparent)
-            p = QPainter(pm)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            c = QColor(self.color)
-            if t == "highlighter":
-                c.setAlphaF(0.5)
-            p.setPen(QPen(QColor(255, 255, 255, 220), 1.2))
-            p.setBrush(c)
-            p.drawEllipse(QPointF(size / 2, size / 2), d / 2, d / 2)
-            p.setPen(QPen(QColor(0, 0, 0, 150), 0.8))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawEllipse(QPointF(size / 2, size / 2), d / 2 + 1.2, d / 2 + 1.2)
-            p.end()
-            self.setCursor(QCursor(pm, size // 2, size // 2))
-        elif t == "eraser":
-            d = int(min(self.width_value(), 200))
-            size = d + 4
-            pm = QPixmap(size * 2, size * 2)
-            pm.setDevicePixelRatio(2)
-            pm.fill(Qt.GlobalColor.transparent)
-            p = QPainter(pm)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            p.setBrush(QColor(255, 255, 255, 40))
-            p.setPen(QPen(QColor(0, 0, 0, 160), 1.5))
-            p.drawEllipse(QPointF(size / 2, size / 2), d / 2, d / 2)
-            p.setPen(QPen(QColor(255, 255, 255, 230), 1, Qt.PenStyle.DashLine))
-            p.drawEllipse(QPointF(size / 2, size / 2), d / 2 - 1.5, d / 2 - 1.5)
-            p.end()
-            self.setCursor(QCursor(pm, size // 2, size // 2))
-        elif t in SHAPE_TOOLS:
-            self.setCursor(Qt.CursorShape.CrossCursor)
-        elif t == "text":
-            self.setCursor(Qt.CursorShape.IBeamCursor)
-        else:  # lazer, spot
-            self.setCursor(Qt.CursorShape.BlankCursor)
+        kind = tools.tool(self.tool).cursor
+        if kind == "dot":
+            self.setCursor(self._pixmap_cursor(int(max(4, min(self.width_value(), CURSOR_MAX_DOT))), self._paint_dot))
+        elif kind == "ring":
+            self.setCursor(self._pixmap_cursor(int(min(self.width_value(), CURSOR_MAX_RING)), self._paint_ring))
+        else:
+            self.setCursor({"cross": Qt.CursorShape.CrossCursor, "ibeam": Qt.CursorShape.IBeamCursor,
+                            "blank": Qt.CursorShape.BlankCursor}[kind])
+
+    @staticmethod
+    def _pixmap_cursor(diameter: int, paint) -> QCursor:
+        size = diameter + 6
+        pm = QPixmap(size * 2, size * 2)
+        pm.setDevicePixelRatio(2)
+        pm.fill(Qt.GlobalColor.transparent)
+        with render.painting(pm) as p:
+            paint(p, QPointF(size / 2, size / 2), diameter / 2)
+        return QCursor(pm, size // 2, size // 2)
+
+    def _paint_dot(self, p: QPainter, center: QPointF, radius: float):
+        alpha = 0.5 if self.tool == "highlighter" else 1.0
+        p.setPen(QPen(QColor(255, 255, 255, 220), 1.2))
+        p.setBrush(render.with_alpha(self.color, alpha))
+        p.drawEllipse(center, radius, radius)
+        p.setPen(QPen(QColor(0, 0, 0, 150), 0.8))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(center, radius + 1.2, radius + 1.2)
+
+    @staticmethod
+    def _paint_ring(p: QPainter, center: QPointF, radius: float):
+        p.setBrush(QColor(255, 255, 255, 40))
+        p.setPen(QPen(QColor(0, 0, 0, 160), 1.5))
+        p.drawEllipse(center, radius, radius)
+        p.setPen(QPen(QColor(255, 255, 255, 230), 1, Qt.PenStyle.DashLine))
+        p.drawEllipse(center, radius - 1.5, radius - 1.5)
 
     # =========================================================== paneller
     def _place_panels(self):
         W, H = self.width(), self.height()
-        tb = self.toolbar
-        tb.adjustSize()
-        pos = self.s.get("toolbar_pos")
+        self.toolbar.adjustSize()
+        pos = self.settings["toolbar_pos"]
         if pos:
-            x = pos[0] * W - tb.width() / 2
-            y = pos[1] * H
+            x, y = pos[0] * W - self.toolbar.width() / 2, pos[1] * H
         else:
-            x, y = (W - tb.width()) / 2, H - tb.height() - 28
-        self.move_panel(tb, QPoint(int(x), int(y)))
-        bp = self.s.get("bubble_pos")
-        bx, by = (bp[0] * W, bp[1] * H) if bp else (W - self.bubble.width() - 24, H * 0.62)
-        self.move_panel(self.bubble, QPoint(int(bx), int(by)))
+            x, y = (W - self.toolbar.width()) / 2, H - self.toolbar.height() - TOOLBAR_BOTTOM_GAP
+        self.move_panel(self.toolbar, QPoint(int(x), int(y)))
+        pos = self.settings["bubble_pos"]
+        gap, rel_y = BUBBLE_DEFAULT
+        x, y = (pos[0] * W, pos[1] * H) if pos else (W - self.bubble.width() - gap, H * rel_y)
+        self.move_panel(self.bubble, QPoint(int(x), int(y)))
 
-    def move_panel(self, w, pt: QPoint):
-        x = max(4, min(self.width() - w.width() - 4, pt.x()))
-        y = max(4, min(self.height() - w.height() - 4, pt.y()))
-        w.move(x, y)
+    def move_panel(self, w: QWidget, pt: QPoint):
+        w.move(max(EDGE, min(self.width() - w.width() - EDGE, pt.x())),
+               max(EDGE, min(self.height() - w.height() - EDGE, pt.y())))
 
-    def panel_moved(self, w):
+    def panel_moved(self, w: QWidget):
         W, H = max(1, self.width()), max(1, self.height())
         if w is self.toolbar:
-            self.s["toolbar_pos"] = [(w.x() + w.width() / 2) / W, w.y() / H]
+            self.settings.set("toolbar_pos", [(w.x() + w.width() / 2) / W, w.y() / H])
         else:
-            self.s["bubble_pos"] = [w.x() / W, w.y() / H]
+            self.settings.set("bubble_pos", [w.x() / W, w.y() / H])
 
     def center_toolbar(self):
-        self.s["toolbar_pos"] = None
+        self.settings.set("toolbar_pos", None)
         self._place_panels()
 
     def collapse(self):
         self.close_flyouts()
         self.hide_hint()
         self.collapsed = True
-        self.s["collapsed"] = True
+        self.settings.set("collapsed", True)
         self.toolbar.hide()
         self.bubble.show()
         self.bubble.raise_()
 
     def expand(self):
         self.collapsed = False
-        self.s["collapsed"] = False
+        self.settings.set("collapsed", False)
         self.bubble.hide()
         self.toolbar.show()
         self._place_panels()
         if self.mode != "draw":
             self.set_mode("draw")
 
-    def _flyout(self, name):
-        if name not in self.flyouts:
-            cls = {"style": StyleFlyout, "shapes": ShapesFlyout, "board": BoardFlyout,
-                   "present": PresentFlyout, "more": MoreFlyout}[name]
-            fl = cls(self)
-            fl.installEventFilter(self)
-            self.flyouts[name] = fl
-        return self.flyouts[name]
-
-    def is_flyout_open(self, name) -> bool:
+    def is_flyout_open(self, name: str) -> bool:
         return name in self.flyouts and self.flyouts[name].isVisible()
 
-    def toggle_flyout(self, name, anchor):
-        fl = self._flyout(name)
-        if fl.isVisible():
-            fl.hide()
-            self.toolbar.sync()
-            return
+    def toggle_flyout(self, name: str, anchor: QWidget):
+        if name not in self.flyouts:
+            self.flyouts[name] = FLYOUTS[name](self)
+            self.flyouts[name].installEventFilter(self)
+        flyout = self.flyouts[name]
+        was_open = flyout.isVisible()
         self.close_flyouts()
         self.hide_hint()
-        fl.refresh()
-        fl.adjustSize()
-        a = QRect(anchor.mapTo(self, QPoint(0, 0)), anchor.size())
-        tb = self.toolbar.geometry()
-        x = max(8, min(self.width() - fl.width() - 8, a.center().x() - fl.width() // 2))
-        y = tb.top() - fl.height() - 10
-        if y < 8:
-            y = tb.bottom() + 10
-        fl.move(x, y)
-        fl.show()
-        fl.raise_()
-        self.toolbar.sync()
+        if not was_open:
+            flyout.refresh()
+            flyout.adjustSize()
+            button = QRect(anchor.mapTo(self, QPoint(0, 0)), anchor.size())
+            bar = self.toolbar.geometry()
+            flyout.move(popup_position(flyout.size(), QRect(button.x(), bar.y(), button.width(), bar.height()),
+                                       self.size()))
+            flyout.show()
+            flyout.raise_()
+        self._ui_changed()
 
     def close_flyouts(self):
-        changed = False
-        for fl in self.flyouts.values():
-            if fl.isVisible():
-                fl.hide()
-                changed = True
-        if changed:
-            self.toolbar.sync()
+        open_flyouts = [fl for fl in self.flyouts.values() if fl.isVisible()]
+        for fl in open_flyouts:
+            fl.hide()
+        if open_flyouts:
+            self._ui_changed()
 
-    def _refresh_flyouts(self):
-        for fl in self.flyouts.values():
-            if fl.isVisible():
-                fl.refresh()
-
-    def show_hint(self, btn):
-        self._hint_target = btn
+    def show_hint(self, button: QWidget):
+        self._hint_target = button
         if self.hint.isVisible():
             self._show_hint_now()
         else:
-            self.hint_timer.start()
+            self._hint_timer.start()
 
     def hide_hint(self):
-        self.hint_timer.stop()
+        self._hint_timer.stop()
         self._hint_target = None
         self.hint.hide()
 
     def _show_hint_now(self):
-        btn = self._hint_target
-        if btn is None or not btn.isVisible():
+        button = self._hint_target
+        if button is None or not button.isVisible():
             return
-        self.hint.setText(btn.hint)
+        self.hint.setText(button.hint)
         self.hint.adjustSize()
-        r = QRect(btn.mapTo(self, QPoint(0, 0)), btn.size())
-        x = max(4, min(self.width() - self.hint.width() - 4, r.center().x() - self.hint.width() // 2))
-        y = r.top() - self.hint.height() - 10
-        if y < 4:
-            y = r.bottom() + 10
-        self.hint.move(x, y)
+        self.hint.move(popup_position(self.hint.size(), QRect(button.mapTo(self, QPoint(0, 0)), button.size()),
+                                      self.size()))
         self.hint.show()
         self.hint.raise_()
 
@@ -488,30 +557,34 @@ class Canvas(QWidget):
         self.help.show()
         self.help.raise_()
 
-    # =========================================================== belge
-    def _page_changed(self, rebuild=True, switched=False):
+    def toggle_help(self):
+        if self.help.isVisible():
+            self.help.hide()
+        else:
+            self.show_help()
+
+    # ============================================================= belge
+    def _finish_pending(self):
+        """Sayfa değişmeden önce yarım kalan yazı/çizim/silgiyi tamamlar."""
+        self.commit_text()
+        self._cancel_live()
+
+    def _page_changed(self, switched: bool = False):
         self.doc.dirty = True
-        if switched:  # kaybolan çizgiler eski sayfaya aitti
+        if switched:  # kaybolan çizgiler önceki sayfaya aitti
             self.fading.clear()
-        if rebuild:
-            self.cache = None
-        self.toolbar.sync()
-        self._refresh_flyouts()
+        self._cache = None
+        self._ui_changed()
         self.update()
 
     def _add_item(self, item):
         self.doc.page.add(item)
         self.doc.dirty = True
-        if self.cache is not None:
-            with render.painting(self.cache) as p:
+        if self._cache is not None:
+            with render.painting(self._cache) as p:
                 render.draw_item(p, item)
         self.update(render.item_bounds(item).toAlignedRect())
-        self.toolbar.sync()
-
-    def _finish_pending(self):
-        """Sayfa değişmeden önce yarım kalan yazı/çizim/silgiyi tamamlar."""
-        self.commit_text()
-        self._cancel_live()
+        self._ui_changed()
 
     def undo(self):
         self._finish_pending()
@@ -532,641 +605,90 @@ class Canvas(QWidget):
 
     def toggle_visible(self):
         self.drawings_visible = not self.drawings_visible
-        self.toolbar.sync()
+        self._ui_changed()
         self.update()
         self.toast("Çizimler gösteriliyor" if self.drawings_visible else "Çizimler gizlendi")
 
-    def _switch_board(self, b):
+    def _switch_board(self, board: str):
         self._finish_pending()
-        self.doc.board = b
-        self.s["board"] = b
+        self.doc.board = board
+        self.doc.dirty = True
         self.fading.clear()
-        self.cache = None
+        self._cache = None
         self.update()
 
-    def set_board(self, b: str):
-        if b == self.doc.board:
+    def set_board(self, board: str):
+        if board == self.doc.board:
             return
-        self.commit_text()
-        self._switch_board(b)
+        self._switch_board(board)
         self._board_before_pass = None
-        # Okunmayan renk seçiliyse düzelt
-        light = QColor(self.color).lightnessF()
-        if b in render.DARK_BOARDS and light < 0.3:
-            self.set_color("#FFFFFF")
-        elif b not in render.DARK_BOARDS and b != "seffaf" and light > 0.9:
-            self.set_color("#212121")
-        if b != "seffaf" and self.mode != "draw":
+        self._fix_color_contrast(board)
+        if board != "seffaf" and self.mode != "draw":
             self.set_mode("draw", toast=False)
-        self.toolbar.sync()
-        self._refresh_flyouts()
-        i, n = self.doc.page_info()
-        self.toast(f"{BOARD_NAMES[b]}" + (f" – sayfa {i}/{n}" if n > 1 else ""))
+        self._ui_changed()
+        index, count = self.doc.page_info()
+        self.toast(BOARD_NAMES[board] + (f" – sayfa {index}/{count}" if count > 1 else ""))
+
+    def _fix_color_contrast(self, board: str):
+        """Seçili renk yeni tahtada okunmuyorsa (kara tahtada siyah gibi) değiştirir."""
+        lightness = QColor(self.color).lightnessF()
+        if board in render.DARK_BOARDS and lightness < 0.3:
+            self.set_color("#FFFFFF")
+        elif board not in render.DARK_BOARDS and board != "seffaf" and lightness > 0.9:
+            self.set_color("#212121")
 
     def cycle_board(self):
-        i = BOARDS.index(self.doc.board)
-        self.set_board(BOARDS[(i + 1) % len(BOARDS)])
+        self.set_board(BOARDS[(BOARDS.index(self.doc.board) + 1) % len(BOARDS)])
 
-    def go_page(self, d: int):
+    def go_page(self, delta: int):
         self._finish_pending()
-        if self.doc.go_page(d):
+        if self.doc.go_page(delta):
             self._page_changed(switched=True)
-            i, n = self.doc.page_info()
-            self.toast(f"Sayfa {i} / {n}")
+            self.toast("Sayfa {} / {}".format(*self.doc.page_info()))
 
     def new_page(self):
         self._finish_pending()
         self.doc.new_page()
         self._page_changed(switched=True)
-        i, n = self.doc.page_info()
-        self.toast(f"Yeni sayfa {i} / {n}")
+        self.toast("Yeni sayfa {} / {}".format(*self.doc.page_info()))
 
     def delete_page(self):
         self._finish_pending()
         if self.doc.delete_page():
             self._page_changed(switched=True)
-            i, n = self.doc.page_info()
-            self.toast(f"Sayfa silindi – şimdi {i} / {n}")
+            self.toast("Sayfa silindi – şimdi {} / {}".format(*self.doc.page_info()))
 
     def toggle_curtain(self):
-        self.curtain_y = None if self.curtain_y is not None else 0.0
-        if self.curtain_y is not None and self.mode != "draw":
+        self.curtain_y = None if self.curtain_active else 0.0
+        if self.curtain_active and self.mode != "draw":
             self.set_mode("draw", toast=False)
-        self.toolbar.sync()
+        self._ui_changed()
         self.update()
 
     def save_session(self):
         try:
             if self.doc.dirty:
                 self.doc.save(SESSION_FILE)
-            self.s.save()
-        except Exception as e:  # kayıt hatası uygulamayı durdurmasın
+        except OSError as e:  # kayıt hatası uygulamayı durdurmasın
             self.log(f"Oturum kaydedilemedi: {e}")
+        if not self.settings.save():
+            self.log("Ayarlar kaydedilemedi")
 
     def quit_app(self):
         self.commit_text()
         self.save_session()
         QApplication.quit()
 
-    # ============================================================= çizim
-    def _rebuild_cache(self):
-        dpr = self.devicePixelRatioF()
-        pm = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
-        pm.setDevicePixelRatio(dpr)
-        pm.fill(Qt.GlobalColor.transparent)
-        with render.painting(pm) as p:
-            for it in self.doc.page.items:
-                render.draw_item(p, it)
-        self.cache = pm
+    # ==================================================== ekran görüntüsü
+    def screenshot(self):
+        self.commit_text()
+        self.capture.screenshot()
 
-    def resizeEvent(self, e):
-        self.cache = None
-        self._place_panels()
-        if self.help.isVisible():
-            self.show_help()
-        super().resizeEvent(e)
+    def export_png(self):
+        self.capture.export_png()
 
-    def paintEvent(self, ev):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        clip = QRectF(ev.rect())
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        p.fillRect(ev.rect(), Qt.GlobalColor.transparent)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-        full = QRectF(self.rect())
-        render.draw_board(p, self.doc.board, full, clip)
-
-        if self.drawings_shown():
-            if self.cache is None:
-                self._rebuild_cache()
-            p.drawPixmap(QPointF(0, 0), self.cache)
-            now = time.monotonic()
-            fs = self.s["fade_secs"]
-            for it, t0 in self.fading:
-                age = now - t0
-                op = 1.0 if age < fs else max(0.0, 1 - (age - fs) / FADE_OUT)
-                render.draw_item(p, it, op)
-
-        if self.live is not None:
-            kind = "highlighter" if self.live_tool == "highlighter" else "pen"
-            render.draw_points(p, self.live, self.color, self.width_value(self.live_tool), kind)
-        if self.shape_start is not None:
-            prev = self._preview_shape()
-            if prev is not None:
-                render.draw_item(p, prev)
-        if self.erasing and self.cursor_pos is not None and self.tool != "eraser":
-            r = self._eraser_radius()
-            p.setPen(QPen(QColor(255, 255, 255, 200), 1.5, Qt.PenStyle.DashLine))
-            p.setBrush(QColor(255, 255, 255, 30))
-            p.drawEllipse(self.cursor_pos, r, r)
-
-        if self.mode == "draw":
-            self._paint_laser(p)
-            if self.tool == "spot" and self.cursor_pos is not None:
-                self._paint_spot(p, full)
-        if self.curtain_y is not None and self.mode == "draw":  # fare modunda ekranı kapatmasın
-            self._paint_curtain(p, full)
-        if self.mode == "draw" and self.doc.board == "seffaf" and not self.capture_hidden:
-            pen = QPen(QColor(91, 140, 255, 150), 3)
-            p.setPen(pen)
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            p.drawRect(full.adjusted(1.5, 1.5, -1.5, -1.5))
-        self._paint_toasts(p)
-
-    def _paint_laser(self, p: QPainter):
-        now = time.monotonic()
-        if len(self.trail) > 1:
-            for i in range(1, len(self.trail)):
-                x0, y0, _ = self.trail[i - 1]
-                x1, y1, t1 = self.trail[i]
-                a = max(0.0, 1 - (now - t1) / TRAIL_LIFE)
-                if a <= 0:
-                    continue
-                for w, alpha in ((16, 0.16), (8, 0.35), (3.5, 1.0)):
-                    c = QColor(LASER)
-                    c.setAlphaF(alpha * a)
-                    p.setPen(QPen(c, w * (0.5 + a / 2), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-                    p.drawLine(QPointF(x0, y0), QPointF(x1, y1))
-        if self.tool == "laser" and self.cursor_pos is not None:
-            g = QRadialGradient(self.cursor_pos, 18)
-            g.setColorAt(0, QColor(255, 255, 255, 255))
-            g.setColorAt(0.18, QColor(255, 80, 80, 255))
-            g.setColorAt(0.45, QColor(255, 45, 45, 140))
-            g.setColorAt(1, QColor(255, 45, 45, 0))
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(g)
-            p.drawEllipse(self.cursor_pos, 18, 18)
-
-    def _paint_spot(self, p: QPainter, full: QRectF):
-        r = float(self.s["spot_radius"])
-        g = QRadialGradient(self.cursor_pos, r + 26)
-        g.setColorAt(0, QColor(0, 0, 0, 0))
-        g.setColorAt(r / (r + 26), QColor(0, 0, 0, 0))
-        g.setColorAt(1, QColor(0, 0, 0, 205))
-        p.fillRect(full, g)
-
-    def _curtain_handle(self) -> QRectF:
-        return QRectF(0, self.curtain_y, self.width(), 44)
-
-    def _paint_curtain(self, p: QPainter, full: QRectF):
-        y = self.curtain_y
-        r = QRectF(0, y, full.width(), full.height() - y)
-        if r.height() <= 0:
-            return
-        g = QLinearGradient(0, y, 0, full.height())
-        g.setColorAt(0, QColor("#1B1F2A"))
-        g.setColorAt(1, QColor("#10131A"))
-        p.fillRect(r, g)
-        p.setPen(QPen(QColor(255, 255, 255, 25), 1))
-        for x in range(0, int(full.width()), 46):  # kumaş kıvrımları
-            p.drawLine(QPointF(x, y + 44), QPointF(x, full.height()))
-        bar = QRectF(full.width() / 2 - 70, y + 14, 140, 8)
-        path = QPainterPath()
-        path.addRoundedRect(bar, 4, 4)
-        p.fillPath(path, QColor(255, 255, 255, 170))
-        if r.height() > 120:
-            f = p.font()
-            f.setPixelSize(15)
-            p.setFont(f)
-            p.setPen(QColor(255, 255, 255, 110))
-            p.drawText(QRectF(0, y + 30, full.width(), 30), Qt.AlignmentFlag.AlignCenter,
-                       "Perde – tutamaktan aşağı sürükleyin")
-
-    # ------------------------------------------------------------- bildirim
-    def toast(self, text: str, at: QPointF | None = None, life=1.5):
-        f = self.font()
-        f.setPixelSize(14 if at is None else 13)
-        f.setWeight(f.Weight.DemiBold)
-        fm = QFontMetricsF(f)
-        w = fm.horizontalAdvance(text) + 36
-        h = 36 if at is None else 30
-        if at is None:
-            self.toasts = [t for t in self.toasts if t["at"] is not None]
-            rect = QRectF((self.width() - w) / 2, 34, w, h)
-        else:
-            rect = QRectF(at.x() - w / 2, at.y() - h / 2, w, h)
-        self.toasts.append({"text": text, "t0": time.monotonic(), "life": life, "rect": rect, "font": f,
-                            "at": at})
-        self.update(rect.adjusted(-4, -4, 4, 4).toAlignedRect())
-        self._ensure_anim()
-
-    def _paint_toasts(self, p: QPainter):
-        now = time.monotonic()
-        for t in self.toasts:
-            age = now - t["t0"]
-            a = 1.0 if age < t["life"] - 0.35 else max(0.0, (t["life"] - age) / 0.35)
-            a = min(a, age / 0.12) if age < 0.12 else a
-            if a <= 0:
-                continue
-            path = QPainterPath()
-            path.addRoundedRect(t["rect"], t["rect"].height() / 2, t["rect"].height() / 2)
-            bg = QColor(18, 20, 27)
-            bg.setAlphaF(0.92 * a)
-            p.fillPath(path, bg)
-            border = QColor(ACCENT)
-            border.setAlphaF(0.7 * a)
-            p.setPen(QPen(border, 1.2))
-            p.drawPath(path)
-            fg = QColor("#FFFFFF")
-            fg.setAlphaF(a)
-            p.setPen(fg)
-            p.setFont(t["font"])
-            p.drawText(t["rect"], Qt.AlignmentFlag.AlignCenter, t["text"])
-
-    # ------------------------------------------------------------ animasyon
-    def _ensure_anim(self):
-        if not self.anim.isActive():
-            self.anim.start()
-
-    def _tick(self):
-        now = time.monotonic()
-        dirty = QRegion()
-        active = False
-        fs = self.s["fade_secs"]
-        keep = []
-        for it, t0 in self.fading:
-            age = now - t0
-            if age >= fs:
-                dirty = dirty.united(QRegion(render.item_bounds(it).toAlignedRect()))
-            if age < fs + FADE_OUT:
-                keep.append([it, t0])
-                active = True
-        self.fading = keep
-        if self.trail:
-            xs = [x for x, _, _ in self.trail]
-            ys = [y for _, y, _ in self.trail]
-            dirty = dirty.united(QRegion(QRectF(min(xs) - 14, min(ys) - 14, max(xs) - min(xs) + 28,
-                                                max(ys) - min(ys) + 28).toAlignedRect()))
-            self.trail = [t for t in self.trail if now - t[2] < TRAIL_LIFE]
-            if self.trail or self.laser_down:
-                active = True
-        live_toasts = []
-        for t in self.toasts:
-            dirty = dirty.united(QRegion(t["rect"].adjusted(-4, -4, 4, 4).toAlignedRect()))
-            if now - t["t0"] < t["life"]:
-                live_toasts.append(t)
-                active = True
-        self.toasts = live_toasts
-        if not dirty.isEmpty():
-            self.update(dirty)
-        if not active:
-            self.anim.stop()
-
-    # ============================================================== fare
-    def _close_overlays(self) -> bool:
-        closed = False
-        if self.help.isVisible():
-            self.help.hide()
-            closed = True
-        if any(fl.isVisible() for fl in self.flyouts.values()):
-            self.close_flyouts()
-            closed = True
-        return closed
-
-    def mousePressEvent(self, e):
-        if self.mode != "draw":
-            return
-        pos = e.position()
-        self.cursor_pos = pos
-        self.hide_hint()
-        if self._close_overlays():
-            return
-        if self.text_edit:
-            self.commit_text()
-            return
-        if self.curtain_y is not None and self._curtain_handle().contains(pos):
-            self.curtain_drag = pos.y() - self.curtain_y
-            return
-        if e.button() == Qt.MouseButton.RightButton:
-            self._begin_erase(pos)
-            return
-        if e.button() != Qt.MouseButton.LeftButton:
-            return
-        t = self.tool
-        if t in FREEHAND:
-            self.live = [(pos.x(), pos.y())]
-            self.live_tool = t
-            self.last_move_t = time.monotonic()
-            self.update(render.points_bounds(self.live, self.width_value(t)).toAlignedRect())
-        elif t in SHAPE_TOOLS:
-            self.shape_start = self.shape_end = pos
-        elif t == "eraser":
-            self._begin_erase(pos)
-        elif t == "text":
-            self._start_text(pos)
-        elif t == "laser":
-            self.laser_down = True
-            self.trail.append((pos.x(), pos.y(), time.monotonic()))
-            self._ensure_anim()
-
-    def mouseMoveEvent(self, e):
-        pos = e.position()
-        old = self.cursor_pos
-        self.cursor_pos = pos
-        if self.mode != "draw":
-            return
-        if self.curtain_drag is not None:
-            prev = self.curtain_y
-            self.curtain_y = max(0.0, min(self.height() - 8.0, pos.y() - self.curtain_drag))
-            top = min(prev, self.curtain_y)
-            self.update(QRect(0, int(top) - 2, self.width(), int(abs(prev - self.curtain_y)) + 80))
-            return
-        if self.live is not None:
-            lx, ly = self.live[-1]
-            if math.hypot(pos.x() - lx, pos.y() - ly) >= 1.0:
-                self.live.append((pos.x(), pos.y()))
-                self.last_move_t = time.monotonic()
-                self.update(render.points_bounds(self.live[-4:], self.width_value(self.live_tool)).toAlignedRect())
-            return
-        if self.shape_start is not None:
-            before = self._preview_bounds()
-            self.shape_end = pos
-            after = self._preview_bounds()
-            self.update(QRegion(before).united(QRegion(after)))
-            return
-        if self.erasing:
-            self._erase_to(pos)
-            return
-        t = self.tool
-        if t == "laser":
-            if self.laser_down:
-                self.trail.append((pos.x(), pos.y(), time.monotonic()))
-                self._ensure_anim()
-            for q in (old, pos):
-                if q is not None:
-                    self.update(QRectF(q.x() - 20, q.y() - 20, 40, 40).toAlignedRect())
-        elif t == "spot":
-            r = self.s["spot_radius"] + 30
-            for q in (old, pos):
-                if q is not None:
-                    self.update(QRectF(q.x() - r, q.y() - r, 2 * r, 2 * r).toAlignedRect())
-            if old is None:
-                self.update()
-
-    def mouseReleaseEvent(self, e):
-        if self.curtain_drag is not None:
-            self.curtain_drag = None
-            return
-        if self.live is not None and e.button() == Qt.MouseButton.LeftButton:
-            self._finish_freehand()
-        elif self.shape_start is not None and e.button() == Qt.MouseButton.LeftButton:
-            self._finish_shape()
-        elif self.erasing:
-            self._end_erase()
-        self.laser_down = False
-
-    def leaveEvent(self, e):
-        if self.tool in ("laser", "spot") and self.cursor_pos is not None:
-            self.cursor_pos = None
-            self.update()
-
-    def wheelEvent(self, e):
-        if self.mode != "draw":
-            return
-        d = 1 if e.angleDelta().y() > 0 else -1
-        if self.tool == "spot":
-            self.s.set("spot_radius", self.s["spot_radius"] + d * 15)
-            self.update()
-        else:
-            self._nudge_width(d)
-
-    def _cancel_live(self):
-        self.live = None
-        self.shape_start = self.shape_end = None
-        if self.erasing:
-            self._end_erase()
-        self.curtain_drag = None
-        self.laser_down = False
-
-    # ---------------------------------------------------------- serbest çizim
-    def _finish_freehand(self):
-        pts, tool = self.live, self.live_tool
-        self.live = None
-        now = time.monotonic()
-        w = self.width_value(tool)
-        dirty = render.points_bounds(pts, w).toAlignedRect()
-        held = tool == "pen" and len(pts) > 8 and now - self.last_move_t > HOLD_TO_SHAPE
-        if tool == "smart" or held:
-            res = recognize(pts)
-            if res:
-                item = Shape(res["kind"], tuple(tuple(p) for p in res["points"]), self.color, w, False)
-                self.update(dirty)
-                self._add_item(item)
-                b = render.item_bounds(item)
-                self.toast(res["label"], at=QPointF(b.center().x(), b.top() - 6), life=0.9)
-                return
-        stroke = Stroke("highlighter" if tool == "highlighter" else "pen", tuple(pts), self.color, w)
-        if tool == "fade":
-            self.fading.append([stroke, now])
-            self._ensure_anim()
-            self.update(dirty)
-            return
-        self._add_item(stroke)
-        self.update(dirty)
-
-    # ----------------------------------------------------------------- şekil
-    def _preview_shape(self):
-        if self.shape_start is None or self.shape_end is None:
-            return None
-        a, b = self.shape_start, self.shape_end
-        if math.hypot(b.x() - a.x(), b.y() - a.y()) < 3:
-            return None
-        x1, y1, x2, y2 = a.x(), a.y(), b.x(), b.y()
-        t = self.tool
-        shift = bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
-        if shift:
-            if t in ("line", "arrow"):
-                ang = math.atan2(y2 - y1, x2 - x1)
-                ang = round(ang / (math.pi / 4)) * (math.pi / 4)
-                ln = math.hypot(x2 - x1, y2 - y1)
-                x2, y2 = x1 + ln * math.cos(ang), y1 + ln * math.sin(ang)
-            else:
-                d = max(abs(x2 - x1), abs(y2 - y1))
-                x2 = x1 + math.copysign(d, x2 - x1 or 1)
-                y2 = y1 + math.copysign(d, y2 - y1 or 1)
-        w = self.width_value()
-        fill = bool(self.s["fill"])
-        if t == "triangle":
-            top, bot = (min(y1, y2), max(y1, y2)) if y2 >= y1 else (max(y1, y2), min(y1, y2))
-            pts = ((x1 + (x2 - x1) / 2, top), (max(x1, x2), bot), (min(x1, x2), bot))
-            return Shape("polygon", pts, self.color, w, fill)
-        return Shape(t, ((x1, y1), (x2, y2)), self.color, w, fill)
-
-    def _preview_bounds(self) -> QRect:
-        s = self._preview_shape()
-        if s is None:
-            p = self.shape_start or QPointF()
-            return QRect(int(p.x()) - 4, int(p.y()) - 4, 8, 8)
-        return render.item_bounds(s).toAlignedRect().adjusted(-2, -2, 2, 2)
-
-    def _finish_shape(self):
-        item = self._preview_shape()
-        dirty = self._preview_bounds()
-        self.shape_start = self.shape_end = None
-        self.update(dirty)
-        if item is not None:
-            self._add_item(item)
-
-    # ----------------------------------------------------------------- silgi
-    def _eraser_radius(self) -> float:
-        return float(self.s["widths"]["eraser"]) / 2
-
-    def _begin_erase(self, pos: QPointF):
-        self.erasing = True
-        self._erase_page = self.doc.page
-        self._erase_page.begin_edit()
-        self.erase_last = pos
-        self._erase_at(pos)
-
-    def _erase_to(self, pos: QPointF):
-        a = self.erase_last or pos
-        r = self._eraser_radius()
-        d = math.hypot(pos.x() - a.x(), pos.y() - a.y())
-        n = max(1, int(d / max(2.0, r * 0.5)))
-        for i in range(1, n + 1):
-            t = i / n
-            self._erase_at(QPointF(a.x() + (pos.x() - a.x()) * t, a.y() + (pos.y() - a.y()) * t))
-        self.erase_last = pos
-        if self.tool != "eraser":  # sağ tık silgisi: daireyi çiz
-            r2 = r + 4
-            self.update(QRectF(a.x() - r2, a.y() - r2, 2 * r2, 2 * r2).toAlignedRect()
-                        .united(QRectF(pos.x() - r2, pos.y() - r2, 2 * r2, 2 * r2).toAlignedRect()))
-
-    def _erase_at(self, pos: QPointF):
-        r = self._eraser_radius()
-        x, y = pos.x(), pos.y()
-        hit = QRectF(x - r, y - r, 2 * r, 2 * r)
-        page = self.doc.page
-        partial = self.s["eraser_mode"] == "parca"
-        new, changed = [], False
-        for it in page.items:
-            if not render.item_bounds(it).intersects(hit):
-                new.append(it)
-                continue
-            if partial and isinstance(it, Stroke):
-                parts = render.erase_stroke(it, x, y, r)
-                if parts is None:
-                    new.append(it)
-                else:
-                    new.extend(parts)
-                    changed = True
-            elif render.item_hit(it, x, y, r):
-                changed = True
-            else:
-                new.append(it)
-        # kaybolan çizgiler de silinebilsin
-        before = len(self.fading)
-        self.fading = [f for f in self.fading if not render.item_hit(f[0], x, y, r)]
-        if changed:
-            page.items = new
-            self._page_changed()
-        elif len(self.fading) != before:
-            self.update()
-
-    def _end_erase(self):
-        self.erasing = False
-        self.erase_last = None
-        if self._erase_page is not None:
-            self._erase_page.end_edit()
-            self._erase_page = None
-        self.toolbar.sync()
-        self.update()
-
-    # ----------------------------------------------------------------- yazı
-    def _start_text(self, pos: QPointF):
-        size = self.width_value("text")
-        ed = TextEditor(self, self.color, size)
-        fm = QFontMetricsF(render.text_font(size))
-        ed.move(int(pos.x() - TextEditor.PAD - 2), int(pos.y() - fm.ascent() * 0.7 - TextEditor.PAD - 2))
-        ed.show()
-        ed.setFocus()
-        self.text_edit = ed
-
-    def commit_text(self):
-        ed = self.text_edit
-        if ed is None:
-            return
-        self.text_edit = None
-        txt = ed.toPlainText().rstrip()
-        org = ed.text_origin()
-        ed.hide()
-        ed.deleteLater()
-        if txt.strip():
-            self._add_item(Text((org.x(), org.y()), txt, ed.color, ed.size_px))
-        self.setFocus()
-
-    def cancel_text(self):
-        ed = self.text_edit
-        if ed is None:
-            return
-        self.text_edit = None
-        ed.hide()
-        ed.deleteLater()
-        self.setFocus()
-
-    # =============================================================== klavye
-    def keyPressEvent(self, e):
-        if self.mode != "draw":
-            return
-        k = e.key()
-        mods = e.modifiers()
-        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
-        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
-        if k == _k("Key_Escape"):
-            if self._close_overlays():
-                return
-            if self.live is not None or self.shape_start is not None:
-                self._cancel_live()
-                self.update()
-                return
-            self.set_mode("pass")
-        elif k == _k("Key_Shift"):
-            if self.shape_start is not None:
-                self.update()
-        elif ctrl and k == _k("Key_Z"):
-            self.redo() if shift else self.undo()
-        elif ctrl and k == _k("Key_Y"):
-            self.redo()
-        elif ctrl and k == _k("Key_S"):
-            self.screenshot()
-        elif k == _k("Key_Delete"):
-            self.clear_page()
-        elif k == _k("Key_PageDown"):
-            self.go_page(1)
-        elif k == _k("Key_PageUp"):
-            self.go_page(-1)
-        elif k in (_k("Key_F1"), _k("Key_Question")):
-            self.help.hide() if self.help.isVisible() else self.show_help()
-        elif ctrl:
-            return
-        elif k in TOOL_KEYS:
-            self.select_tool(TOOL_KEYS[k], from_toolbar=False)
-        elif _k("Key_1") <= k <= _k("Key_9"):
-            self.set_color(PALETTE[k - _k("Key_1")])
-            self._refresh_flyouts()
-        elif k in (_k("Key_Plus"), _k("Key_Equal"), _k("Key_Asterisk")):
-            self._nudge_width(1)
-        elif k in (_k("Key_Minus"), _k("Key_Underscore")):
-            self._nudge_width(-1)
-        elif k == _k("Key_G"):
-            self.toggle_visible()
-        elif k == _k("Key_B"):
-            self.cycle_board()
-        elif k == _k("Key_K"):
-            self.toggle_curtain()
-
-    def keyReleaseEvent(self, e):
-        if e.key() == _k("Key_Shift") and self.shape_start is not None:
-            self.update()
-
-    # ======================================================= ekran görüntüsü
-    def _pictures_dir(self) -> Path:
-        base = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.PicturesLocation)
-        d = Path(base or Path.home()) / "Abdi Kalem"
-        d.mkdir(parents=True, exist_ok=True)
-        return d
-
-    def _set_capture_hidden(self, hidden: bool):
+    def set_capture_hidden(self, hidden: bool):
+        """Ekran görüntüsü sırasında arayüzü gizler ve sonra aynen geri getirir."""
         self.capture_hidden = hidden
         if hidden:
             self.hide_hint()
@@ -1180,73 +702,421 @@ class Canvas(QWidget):
             self._hidden_ui = []
         self.update()
 
-    def screenshot(self):
-        if self._capturing:  # önceki çekim bitmeden ikinci çağrı yok sayılır
-            return
-        self._capturing = True
-        self.commit_text()
-        path = self._pictures_dir() / time.strftime("ekran_%Y-%m-%d_%H-%M-%S.png")
-        spectacle = shutil.which("spectacle")
-        self._set_capture_hidden(True)
-        if not spectacle:
-            QTimer.singleShot(60, lambda: self._shot_done(path, False))
-            return
-
-        def run():
-            proc = QProcess(self)
-            proc.finished.connect(lambda code, _st: self._shot_done(path, code == 0 and path.exists()))
-            proc.errorOccurred.connect(lambda _e: self._shot_done(path, False))
-            proc.start(spectacle, ["-b", "-n", "-f", "-o", str(path)])
-            self._shot_proc = proc
-            QTimer.singleShot(SHOT_TIMEOUT_MS, lambda: self._shot_done(path, False))
-        QTimer.singleShot(220, run)
-
-    def _shot_done(self, path: Path, ok: bool):
-        if not self._capturing:  # zaman aşımı ve bitiş sinyalinden yalnızca ilki işlenir
-            return
-        self._capturing = False
-        proc, self._shot_proc = self._shot_proc, None
-        if proc is not None:
-            if proc.state() != QProcess.ProcessState.NotRunning:
-                proc.kill()
-            proc.deleteLater()
-        self._set_capture_hidden(False)
-        if not ok:  # yedek: yalnızca çizimleri kaydet
-            self.render_image().save(str(path))
-            self.toast(f"Çizim kaydedildi: Resimler/Abdi Kalem/{path.name}", life=2.6)
-        else:
-            self.toast(f"Ekran görüntüsü kaydedildi: Resimler/Abdi Kalem/{path.name}", life=2.6)
-
     def render_image(self) -> QImage:
+        """Tahta ve çizimler (arayüz olmadan) – yedek ekran görüntüsü ve PNG için."""
         dpr = self.devicePixelRatioF()
         img = QImage(int(self.width() * dpr), int(self.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied)
         img.setDevicePixelRatio(dpr)
         img.fill(Qt.GlobalColor.transparent)
         with render.painting(img) as p:
             render.draw_board(p, self.doc.board, QRectF(self.rect()))
-            for it in self.doc.page.items:
-                render.draw_item(p, it)
+            for item in self.doc.page.items:
+                render.draw_item(p, item)
         return img
 
-    def export_png(self):
-        path = self._pictures_dir() / time.strftime("cizim_%Y-%m-%d_%H-%M-%S.png")
-        self.render_image().save(str(path))
-        self.toast(f"Kaydedildi: Resimler/Abdi Kalem/{path.name}", life=2.6)
+    # ================================================================ çizim
+    def _drawings_cache(self) -> QPixmap:
+        if self._cache is None:
+            dpr = self.devicePixelRatioF()
+            pm = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            with render.painting(pm) as p:
+                for item in self.doc.page.items:
+                    render.draw_item(p, item)
+            self._cache = pm
+        return self._cache
+
+    def resizeEvent(self, e):
+        self._cache = None
+        self._place_panels()
+        if self.help.isVisible():
+            self.show_help()
+        super().resizeEvent(e)
+
+    def paintEvent(self, ev):
+        """Katmanlar alttan üste: tahta, çizimler, sürmekte olan çizim, lazer/spot, perde, çerçeve, bildirim."""
+        now = time.monotonic()
+        full = QRectF(self.rect())
+        with render.painting(self) as p:
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.fillRect(ev.rect(), Qt.GlobalColor.transparent)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            render.draw_board(p, self.doc.board, full, QRectF(ev.rect()))
+            if self.drawings_shown():
+                self._paint_drawings(p, now)
+            self._paint_in_progress(p)
+            if self.mode == "draw":
+                self._paint_pointer_tools(p, full, now)
+                if self.curtain_active:  # fare modunda perde ekranı kapatmasın
+                    overlays.paint_curtain(p, full, self.curtain_y)
+                if self.doc.board == "seffaf" and not self.capture_hidden:
+                    self._paint_draw_frame(p, full)
+            self.toasts.paint(p, now)
+
+    def _paint_drawings(self, p: QPainter, now: float):
+        p.drawPixmap(QPointF(0, 0), self._drawings_cache())
+        for fading in self.fading:
+            render.draw_item(p, fading.item, fade_opacity(now - fading.released, self.fade_secs))
+
+    def _paint_in_progress(self, p: QPainter):
+        if self._live is not None:
+            kind = "highlighter" if self._live_tool == "highlighter" else "pen"
+            render.draw_points(p, self._live, self.color, self.width_value(self._live_tool), kind)
+        preview = self._preview_shape()
+        if preview is not None:
+            render.draw_item(p, preview)
+        if self._erasing and self._cursor_pos is not None and self.tool != "eraser":  # sağ tık silgisi
+            r = self._eraser_radius()
+            p.setPen(QPen(QColor(255, 255, 255, 200), 1.5, Qt.PenStyle.DashLine))
+            p.setBrush(QColor(255, 255, 255, 30))
+            p.drawEllipse(self._cursor_pos, r, r)
+
+    def _paint_pointer_tools(self, p: QPainter, full: QRectF, now: float):
+        self.trail.paint(p, now)
+        if self._cursor_pos is None:
+            return
+        if self.tool == "laser":
+            overlays.paint_laser_dot(p, self._cursor_pos)
+        elif self.tool == "spot":
+            overlays.paint_spot(p, full, self._cursor_pos, self.settings["spot_radius"])
+
+    @staticmethod
+    def _paint_draw_frame(p: QPainter, full: QRectF):
+        p.setPen(QPen(QColor(*theme.ACCENT_RGB, 150), DRAW_FRAME_WIDTH))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        half = DRAW_FRAME_WIDTH / 2
+        p.drawRect(full.adjusted(half, half, -half, -half))
+
+    # ------------------------------------------------------------- bildirim
+    def toast(self, text: str, at: QPointF | None = None, life: float = overlays.TOAST_LIFE):
+        toast = self.toasts.show(text, time.monotonic(), self.width(), at, life)
+        self.update(toast.dirty_rect().toAlignedRect())
+        self._ensure_anim()
+
+    # ------------------------------------------------------------ animasyon
+    def _ensure_anim(self):
+        if not self._anim.isActive():
+            self._anim.start()
+
+    def _tick(self):
+        now = time.monotonic()
+        dirty = QRegion()
+        for fading in self.fading:
+            if now - fading.released >= self.fade_secs:  # sönmeye başladı
+                dirty = dirty.united(QRegion(render.item_bounds(fading.item).toAlignedRect()))
+        self.fading = [f for f in self.fading if now - f.released < self.fade_secs + FADE_OUT]
+        if self.trail:
+            dirty = dirty.united(QRegion(self.trail.bounds().toAlignedRect()))
+            self.trail.prune(now)
+        for rect in self.toasts.prune(now):
+            dirty = dirty.united(QRegion(rect.toAlignedRect()))
+        if not dirty.isEmpty():
+            self.update(dirty)
+        if not (self.fading or self.trail or self._laser_down or self.toasts):
+            self._anim.stop()
+
+    # ================================================================= fare
+    def _close_overlays(self) -> bool:
+        """Açık panel/yardım varsa kapatır; tıklama başka bir şey yapmasın diye True döner."""
+        was_open = self.help.isVisible() or any(fl.isVisible() for fl in self.flyouts.values())
+        self.help.hide()
+        self.close_flyouts()
+        return was_open
+
+    def mousePressEvent(self, e):
+        if self.mode != "draw":
+            return
+        pos = e.position()
+        self._cursor_pos = pos
+        self.hide_hint()
+        if self._close_overlays():
+            return
+        if self.text_edit:
+            self.commit_text()
+            return
+        if self.curtain_active and overlays.curtain_handle(self.curtain_y, self.width()).contains(pos):
+            self._curtain_drag = pos.y() - self.curtain_y
+        elif e.button() == Qt.MouseButton.RightButton:
+            self._begin_erase(pos)
+        elif e.button() == Qt.MouseButton.LeftButton:
+            self._press_tool(pos)
+
+    def _press_tool(self, pos: QPointF):
+        t = self.tool
+        if t in tools.FREEHAND:
+            self._live = [(pos.x(), pos.y())]
+            self._live_tool = t
+            self._last_move = time.monotonic()
+            self.update(render.points_bounds(self._live, self.width_value(t)).toAlignedRect())
+        elif t in tools.SHAPE_TOOLS:
+            self._shape_start = self._shape_end = pos
+        elif t == "eraser":
+            self._begin_erase(pos)
+        elif t == "text":
+            self._start_text(pos)
+        elif t == "laser":
+            self._laser_down = True
+            self.trail.add(pos.x(), pos.y(), time.monotonic())
+            self._ensure_anim()
+
+    def mouseMoveEvent(self, e):
+        pos = e.position()
+        old, self._cursor_pos = self._cursor_pos, pos
+        if self.mode != "draw":
+            return
+        if self._curtain_drag is not None:
+            self._drag_curtain(pos)
+        elif self._live is not None:
+            self._extend_stroke(pos)
+        elif self._shape_start is not None:
+            before = self._preview_bounds()
+            self._shape_end = pos
+            self.update(QRegion(before).united(QRegion(self._preview_bounds())))
+        elif self._erasing:
+            self._erase_to(pos)
+        elif self.tool == "laser":
+            if self._laser_down:
+                self.trail.add(pos.x(), pos.y(), time.monotonic())
+                self._ensure_anim()
+            self._update_around(old, pos, overlays.laser_dot_rect)
+        elif self.tool == "spot":
+            if old is None:
+                self.update()
+            radius = self.settings["spot_radius"]
+            self._update_around(old, pos, lambda q: overlays.spot_rect(q, radius))
+
+    def _update_around(self, old: QPointF | None, new: QPointF, rect_of):
+        for q in (old, new):
+            if q is not None:
+                self.update(rect_of(q).toAlignedRect())
+
+    def _drag_curtain(self, pos: QPointF):
+        prev = self.curtain_y
+        self.curtain_y = max(0.0, min(self.height() - 8.0, pos.y() - self._curtain_drag))
+        top = min(prev, self.curtain_y)
+        self.update(QRect(0, int(top) - 2, self.width(),
+                          int(abs(prev - self.curtain_y)) + overlays.CURTAIN_HANDLE_H * 2))
+
+    def _extend_stroke(self, pos: QPointF):
+        lx, ly = self._live[-1]
+        if math.hypot(pos.x() - lx, pos.y() - ly) >= MIN_STROKE_STEP:
+            self._live.append((pos.x(), pos.y()))
+            self._last_move = time.monotonic()
+            # yumuşatma son birkaç noktayı etkiler
+            self.update(render.points_bounds(self._live[-4:], self.width_value(self._live_tool)).toAlignedRect())
+
+    def mouseReleaseEvent(self, e):
+        left = e.button() == Qt.MouseButton.LeftButton
+        if self._curtain_drag is not None:
+            self._curtain_drag = None
+        elif self._live is not None and left:
+            self._finish_freehand()
+        elif self._shape_start is not None and left:
+            self._finish_shape()
+        elif self._erasing:
+            self._end_erase()
+        self._laser_down = False
+
+    def leaveEvent(self, e):
+        if self.tool in ("laser", "spot") and self._cursor_pos is not None:
+            self._cursor_pos = None
+            self.update()
+
+    def wheelEvent(self, e):
+        if self.mode != "draw":
+            return
+        step = 1 if e.angleDelta().y() > 0 else -1
+        if self.tool == "spot":
+            self.settings.set("spot_radius", self.settings["spot_radius"] + step * SPOT_STEP)
+            self.update()
+        else:
+            self._nudge_width(step)
+
+    def _cancel_live(self):
+        self._live = None
+        self._shape_start = self._shape_end = None
+        if self._erasing:
+            self._end_erase()
+        self._curtain_drag = None
+        self._laser_down = False
+
+    # ---------------------------------------------------------- serbest çizim
+    def _finish_freehand(self):
+        pts, tool = self._live, self._live_tool
+        self._live = None
+        now = time.monotonic()
+        width = self.width_value(tool)
+        self.update(render.points_bounds(pts, width).toAlignedRect())
+        held_still = tool == "pen" and len(pts) > 8 and now - self._last_move > HOLD_TO_SHAPE
+        if tool == "smart" or held_still:
+            shape = recognize(pts)
+            if shape:
+                item = Shape(shape["kind"], tuple(tuple(p) for p in shape["points"]), self.color, width, False)
+                self._add_item(item)
+                bounds = render.item_bounds(item)
+                self.toast(shape["label"], at=QPointF(bounds.center().x(), bounds.top() - 6), life=SHAPE_LABEL_LIFE)
+                return
+        stroke = Stroke("highlighter" if tool == "highlighter" else "pen", tuple(pts), self.color, width)
+        if tool == "fade":
+            self.fading.append(FadingStroke(stroke, now))
+            self._ensure_anim()
+        else:
+            self._add_item(stroke)
+
+    # ----------------------------------------------------------------- şekil
+    def _preview_shape(self) -> Shape | None:
+        a, b = self._shape_start, self._shape_end
+        if a is None or b is None or math.hypot(b.x() - a.x(), b.y() - a.y()) < MIN_SHAPE_DRAG:
+            return None
+        shift = bool(QGuiApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        kind, points = geometry.shape_points(self.tool, (a.x(), a.y()), (b.x(), b.y()), shift)
+        return Shape(kind, points, self.color, self.width_value(), self.fill)
+
+    def _preview_bounds(self) -> QRect:
+        shape = self._preview_shape()
+        if shape is None:
+            p = self._shape_start or QPointF()
+            return QRect(int(p.x()) - 4, int(p.y()) - 4, 8, 8)
+        return render.item_bounds(shape).toAlignedRect().adjusted(-2, -2, 2, 2)
+
+    def _finish_shape(self):
+        item = self._preview_shape()
+        self.update(self._preview_bounds())
+        self._shape_start = self._shape_end = None
+        if item is not None:
+            self._add_item(item)
+
+    # ----------------------------------------------------------------- silgi
+    def _eraser_radius(self) -> float:
+        return float(self.settings["widths"]["eraser"]) / 2
+
+    def _begin_erase(self, pos: QPointF):
+        self._erasing = True
+        self._erase_page = self.doc.page
+        self._erase_page.begin_edit()
+        self._erase_last = pos
+        self._erase_at(pos)
+
+    def _erase_to(self, pos: QPointF):
+        start = self._erase_last or pos
+        r = self._eraser_radius()
+        steps = max(1, int(math.hypot(pos.x() - start.x(), pos.y() - start.y()) / max(2.0, r * 0.5)))
+        for i in range(1, steps + 1):
+            t = i / steps
+            self._erase_at(QPointF(start.x() + (pos.x() - start.x()) * t, start.y() + (pos.y() - start.y()) * t))
+        self._erase_last = pos
+        if self.tool != "eraser":  # sağ tık silgisinin halkasını yeniden çiz
+            m = r + 4
+            self.update(QRectF(start.x() - m, start.y() - m, 2 * m, 2 * m).toAlignedRect()
+                        .united(QRectF(pos.x() - m, pos.y() - m, 2 * m, 2 * m).toAlignedRect()))
+
+    def _erase_at(self, pos: QPointF):
+        r = self._eraser_radius()
+        x, y = pos.x(), pos.y()
+        hit_area = QRectF(x - r, y - r, 2 * r, 2 * r)
+        partial = self.eraser_mode == "parca"
+        kept, changed = [], False
+        for item in self._erase_page.items:
+            if not render.item_bounds(item).intersects(hit_area):
+                kept.append(item)
+            elif partial and isinstance(item, Stroke):
+                parts = render.erase_stroke(item, x, y, r)
+                kept.extend([item] if parts is None else parts)
+                changed |= parts is not None
+            elif render.item_hit(item, x, y, r):
+                changed = True
+            else:
+                kept.append(item)
+        fading_before = len(self.fading)  # kaybolan çizgiler de silinebilir
+        self.fading = [f for f in self.fading if not render.item_hit(f.item, x, y, r)]
+        if changed:
+            self._erase_page.replace_items(kept)
+            self._page_changed()
+        elif len(self.fading) != fading_before:
+            self.update()
+
+    def _end_erase(self):
+        self._erasing = False
+        self._erase_last = None
+        if self._erase_page is not None:
+            self._erase_page.end_edit()
+            self._erase_page = None
+        self._ui_changed()
+        self.update()
+
+    # ----------------------------------------------------------------- yazı
+    def _start_text(self, pos: QPointF):
+        size = self.width_value("text")
+        editor = TextEditor(self, self.color, size)
+        ascent = QFontMetricsF(render.text_font(size)).ascent()
+        offset = TextEditor.PAD + 2
+        editor.move(int(pos.x() - offset), int(pos.y() - ascent * 0.7 - offset))  # tık ≈ ilk satırın ortası
+        editor.show()
+        editor.setFocus()
+        self.text_edit = editor
+
+    def commit_text(self):
+        editor = self._close_text_editor()
+        if editor is not None and editor.toPlainText().strip():
+            origin = editor.text_origin()
+            self._add_item(Text((origin.x(), origin.y()), editor.toPlainText().rstrip(), editor.color,
+                                editor.size_px))
+
+    def cancel_text(self):
+        self._close_text_editor()
+
+    def _close_text_editor(self) -> TextEditor | None:
+        editor, self.text_edit = self.text_edit, None
+        if editor is not None:
+            editor.hide()
+            editor.deleteLater()
+            self.setFocus()
+        return editor
+
+    # =============================================================== klavye
+    def keyPressEvent(self, e):
+        """Öncelik: Esc → Ctrl kısayolları → araç harfleri → rakamlar → diğer tuşlar."""
+        if self.mode != "draw":
+            return
+        k = e.key()
+        mods = e.modifiers()
+        if k == _key(K.Key_Escape):
+            self._on_escape()
+        elif k == _key(K.Key_Shift):
+            self._refresh_shape_preview()
+        elif mods & Qt.KeyboardModifier.ControlModifier:
+            if k == _key(K.Key_Z) and mods & Qt.KeyboardModifier.ShiftModifier:
+                self.redo()
+            elif k in self._ctrl_keys:
+                self._ctrl_keys[k]()
+            # tanımsız Ctrl+tuş bilerek hiçbir şey yapmaz (Ctrl+S akıllı kalemi seçmesin)
+        elif k in tools.TOOL_KEY_CODES:
+            self.select_tool(tools.TOOL_KEY_CODES[k], from_toolbar=False)
+        elif _key(K.Key_1) <= k <= _key(K.Key_9):
+            self.set_color(PALETTE[k - _key(K.Key_1)])
+        elif k in self._plain_keys:
+            self._plain_keys[k]()
+
+    def keyReleaseEvent(self, e):
+        if e.key() == _key(K.Key_Shift):
+            self._refresh_shape_preview()
+
+    def _refresh_shape_preview(self):
+        if self._shape_start is not None:
+            self.update()
+
+    def _on_escape(self):
+        if self._close_overlays():
+            return
+        if self._live is not None or self._shape_start is not None:
+            self._cancel_live()
+            self.update()
+            return
+        self.set_mode("pass")
 
     # ================================================================== IPC
-    def handle_command(self, cmd: str):
-        cmd = cmd.strip()
-        if cmd == "toggle":
-            self.toggle_mode()
-        elif cmd == "draw":
-            self.set_mode("draw")
-        elif cmd == "pass":
-            self.set_mode("pass")
-        elif cmd == "show":
-            self.expand()
-        elif cmd == "quit":
-            self.quit_app()
-        elif cmd == "undo":
-            self.undo()
-        elif cmd == "clear":
-            self.clear_page()
+    def handle_command(self, command: str):
+        action = self._commands.get(command.strip())
+        if action is not None:
+            action()

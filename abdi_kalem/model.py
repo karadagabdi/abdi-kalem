@@ -147,6 +147,10 @@ class Page:
         return True
 
     # Silgi gibi sürekli değişiklikler tek adımda geri alınsın diye:
+    # begin_edit → replace_items (çok kez) → end_edit
+    def replace_items(self, new_items):
+        self.items = list(new_items)
+
     def begin_edit(self):
         self._edit_base = list(self.items)
 

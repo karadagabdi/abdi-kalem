@@ -1,9 +1,13 @@
 """Abdi Kalem – SVG çizgi simgeleri (24×24 ızgara)."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from PyQt6.QtCore import QByteArray, Qt
 from PyQt6.QtGui import QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
+
+from . import theme
 
 _DOTS3 = "".join(f'<circle cx="{x}" cy="12" r="1.7" fill="currentColor" stroke="none"/>' for x in (5.5, 12, 18.5))
 _GRIP = "".join(f'<circle cx="{x}" cy="{y}" r="1.5" fill="currentColor" stroke="none"/>'
@@ -51,7 +55,6 @@ PATHS = {
               'a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.5"/>',
     "more": _DOTS3,
     "collapse": '<path d="M6 9.5l6 6 6-6"/>',
-    "close": '<path d="M6 6l12 12M18 6L6 18"/>',
     "pointer": '<path d="M5.5 3.5l12 10.3-5.3.6 3 5.8-2.3 1.2-3-5.9-4.4 3.6z" fill="currentColor" fill-opacity=".18"/>',
     "chev_left": '<path d="M15 5l-7 7 7 7"/>',
     "chev_right": '<path d="M9 5l7 7-7 7"/>',
@@ -66,15 +69,7 @@ PATHS = {
     "page_del": '<path d="M6 3h8l4 4v14H6z"/><path d="M9.5 13h5"/>',
 }
 
-APP_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-<stop offset="0" stop-color="#5B8CFF"/><stop offset="1" stop-color="#8B5CF6"/></linearGradient></defs>
-<rect x="6" y="6" width="116" height="116" rx="30" fill="url(#g)"/>
-<path d="M24 94c9-13 17-15 23-8s14 7 22-5" fill="none" stroke="#fff" stroke-opacity=".55"
- stroke-width="7" stroke-linecap="round"/>
-<path d="M69 88l4.5-15.5 29-29a8 8 0 0 1 11.3 11.3l-29 29z" fill="#fff"/>
-<path d="M69 88l4.5-15.5 11 11z" fill="#FFD54F"/>
-</svg>"""
+APP_ICON_FILE = Path(__file__).with_name("assets") / "abdi-kalem.svg"
 
 
 def svg(name: str, color: str) -> str:
@@ -95,23 +90,23 @@ def render_svg(data: str, size: int, dpr: float = 2.0) -> QPixmap:
     return pm
 
 
-def pixmap(name: str, color: str = "#D7DBE4", size: int = 22) -> QPixmap:
+def pixmap(name: str, color: str = theme.TEXT, size: int = 22) -> QPixmap:
     return render_svg(svg(name, color), size)
 
 
 _cache: dict = {}
 
 
-def icon(name: str, color: str = "#D7DBE4", on_color: str = "#FFFFFF") -> QIcon:
+def icon(name: str, color: str = theme.TEXT, on_color: str = "#FFFFFF") -> QIcon:
     key = (name, color, on_color)
     if key not in _cache:
         ic = QIcon()
         ic.addPixmap(pixmap(name, color), QIcon.Mode.Normal, QIcon.State.Off)
         ic.addPixmap(pixmap(name, on_color), QIcon.Mode.Normal, QIcon.State.On)
-        ic.addPixmap(pixmap(name, "#5C6270"), QIcon.Mode.Disabled, QIcon.State.Off)
+        ic.addPixmap(pixmap(name, theme.ICON_DISABLED), QIcon.Mode.Disabled, QIcon.State.Off)
         _cache[key] = ic
     return _cache[key]
 
 
 def app_icon() -> QIcon:
-    return QIcon(render_svg(APP_ICON_SVG, 64))
+    return QIcon(str(APP_ICON_FILE))

@@ -149,7 +149,7 @@ def run_app(cmd: str | None) -> int:
     from . import icons
     from .canvas import Canvas
     from .model import Document
-    from .toolbar import STYLE
+    from .theme import STYLE
 
     def excepthook(t, v, tb):  # PyQt varsayılanı uygulamayı sonlandırır; kaydet ve devam et
         log("Beklenmeyen hata:\n" + "".join(traceback.format_exception(t, v, tb)))

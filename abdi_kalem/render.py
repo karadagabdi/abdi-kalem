@@ -6,7 +6,7 @@ import weakref
 from contextlib import contextmanager
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
+from PyQt6.QtGui import (QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
                          QPainterPathStroker, QPen, QPolygonF)
 
 from . import geometry
@@ -14,6 +14,9 @@ from .model import Shape, Stroke, Text
 
 HIGHLIGHT_ALPHA = 0.38
 FILL_ALPHA = 0.28
+ARROW_HEAD_SCALE = 3.4       # ok başı boyu = kalınlık × bu sayı …
+ARROW_HEAD_MIN = 14.0        # … ama en az bu kadar (px)
+ARROW_SPREAD_DEG = 26
 TEXT_FLAGS = (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop).value
 
 @contextmanager
@@ -70,11 +73,15 @@ def shape_path(kind: str, points) -> QPainterPath:
     return path
 
 
+def arrow_head_size(width: float) -> float:
+    return max(ARROW_HEAD_MIN, width * ARROW_HEAD_SCALE)
+
+
 def arrow_head(points, width: float) -> QPolygonF:
     (x1, y1), (x2, y2) = points[0], points[-1]
     ang = math.atan2(y2 - y1, x2 - x1)
-    size = max(14.0, width * 3.4)
-    spread = math.radians(26)
+    size = arrow_head_size(width)
+    spread = math.radians(ARROW_SPREAD_DEG)
     a = QPointF(x2 - size * math.cos(ang - spread), y2 - size * math.sin(ang - spread))
     b = QPointF(x2 - size * math.cos(ang + spread), y2 - size * math.sin(ang + spread))
     return QPolygonF([QPointF(x2, y2), a, b])
@@ -113,7 +120,7 @@ def item_bounds(item) -> QRectF:
         else:
             m = item.width / 2 + 3
             if isinstance(item, Shape) and item.kind == "arrow":
-                m += item.width * 3.4 + 14
+                m += arrow_head_size(item.width)
             b = item_path(item).boundingRect().adjusted(-m, -m, m, m)
         _bounds[item] = b
     return b
@@ -127,7 +134,7 @@ def points_bounds(points, width: float) -> QRectF:
 
 
 # ------------------------------------------------------------------- çizim
-def _color(hexcolor: str, alpha: float) -> QColor:
+def with_alpha(hexcolor: str, alpha: float) -> QColor:
     c = QColor(hexcolor)
     c.setAlphaF(max(0.0, min(1.0, alpha)))
     return c
@@ -135,7 +142,7 @@ def _color(hexcolor: str, alpha: float) -> QColor:
 
 def draw_points(p: QPainter, points, color: str, width: float, kind: str, opacity: float = 1.0, path=None):
     alpha = (HIGHLIGHT_ALPHA if kind == "highlighter" else 1.0) * opacity
-    c = _color(color, alpha)
+    c = with_alpha(color, alpha)
     if len(points) == 1:
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(c)
@@ -151,10 +158,10 @@ def draw_item(p: QPainter, item, opacity: float = 1.0):
     if isinstance(item, Stroke):
         draw_points(p, item.points, item.color, item.width, item.kind, opacity, item_path(item))
     elif isinstance(item, Shape):
-        c = _color(item.color, opacity)
+        c = with_alpha(item.color, opacity)
         p.setPen(QPen(c, item.width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         if item.fill and item.kind not in ("line", "arrow"):
-            p.setBrush(_color(item.color, FILL_ALPHA * opacity))
+            p.setBrush(with_alpha(item.color, FILL_ALPHA * opacity))
         else:
             p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawPath(item_path(item))
@@ -165,7 +172,7 @@ def draw_item(p: QPainter, item, opacity: float = 1.0):
             p.drawPolygon(arrow_head(item.points, item.width))
     elif isinstance(item, Text):
         p.setFont(text_font(item.size))
-        p.setPen(_color(item.color, opacity))
+        p.setPen(with_alpha(item.color, opacity))
         p.drawText(QRectF(item.pos[0], item.pos[1], 1e5, 1e5), TEXT_FLAGS, item.text)
 
 

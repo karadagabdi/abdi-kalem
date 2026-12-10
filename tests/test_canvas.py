@@ -1,17 +1,16 @@
 """Çizim katmanı regresyon testleri (Qt ekransız modda)."""
 import time
 import unittest
-from pathlib import Path
 from unittest import mock
 
-from PyQt6.QtCore import QEvent, QPointF, Qt
+from PyQt6.QtCore import QEvent, QPointF, QRect, QSize, Qt
 from PyQt6.QtGui import QKeyEvent, QMouseEvent
 from PyQt6.QtWidgets import QApplication
 
-from abdi_kalem import canvas as canvas_module
-from abdi_kalem.canvas import Canvas
+from abdi_kalem import capture
+from abdi_kalem.canvas import Canvas, input_region, popup_position
 from abdi_kalem.model import Document, Stroke
-from abdi_kalem.settings import PALETTE, Settings
+from abdi_kalem.settings import DATA_DIR, PALETTE, Settings
 
 app = QApplication.instance() or QApplication([])
 
@@ -48,14 +47,51 @@ class CanvasTestCase(unittest.TestCase):
 
 class ScreenshotTest(CanvasTestCase):
     def test_double_screenshot_keeps_toolbar(self):
-        with mock.patch.object(canvas_module.shutil, "which", return_value=None), \
-                mock.patch.object(Canvas, "_pictures_dir", return_value=Path(canvas_module.SESSION_FILE).parent):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(capture.shutil, "which", return_value=None), \
+                mock.patch.object(capture, "pictures_dir", return_value=DATA_DIR):
             self.c.screenshot()
             self.c.screenshot()  # ikinci çağrı ilkini bozmamalı
-            process(0.3)
-        self.assertFalse(self.c._capturing)
+            self.assertFalse(self.c.toolbar.isVisible())
+            process(0.4)
+        self.assertFalse(self.c.capture.busy)
         self.assertTrue(self.c.toolbar.isVisible())
         self.assertFalse(self.c.capture_hidden)
+
+
+class InputRegionTest(unittest.TestCase):
+    """Fare modunda girdi bölgesi asla boş olmamalı – boş maske tüm ekranı kilitler."""
+
+    def test_draw_mode_takes_whole_screen(self):
+        self.assertTrue(input_region("draw", [QRect(0, 0, 10, 10)]).isEmpty())
+
+    def test_pass_mode_only_ui(self):
+        region = input_region("pass", [QRect(10, 10, 100, 40), QRect(500, 500, 20, 20)])
+        self.assertTrue(region.contains(QRect(20, 20, 5, 5)))
+        self.assertFalse(region.contains(QRect(300, 300, 5, 5)))
+
+    def test_pass_mode_never_empty(self):
+        self.assertFalse(input_region("pass", []).isEmpty())
+
+    def test_canvas_uses_toolbar_region_in_pass_mode(self):
+        c = Canvas(Settings.load(), Document(), log=lambda *_: None)
+        self.addCleanup(c.deleteLater)
+        c.start("pass", collapsed=False)
+        widgets = [w.geometry() for w in c._ui_widgets()]
+        self.assertIn(c.toolbar.geometry(), widgets)
+
+
+class PopupPositionTest(unittest.TestCase):
+    def test_above_anchor_when_room(self):
+        anchor = QRect(500, 700, 40, 40)
+        pos = popup_position(QSize(100, 50), anchor, QSize(1200, 800))
+        self.assertEqual(pos.y(), 700 - 50 - 10)
+        self.assertEqual(pos.x(), anchor.center().x() - 50)
+
+    def test_below_when_no_room_and_clamped_to_screen(self):
+        pos = popup_position(QSize(300, 50), QRect(0, 5, 40, 40), QSize(1200, 800))
+        self.assertGreater(pos.y(), 5)
+        self.assertGreaterEqual(pos.x(), 4)
 
 
 class EraseTest(CanvasTestCase):
@@ -121,7 +157,7 @@ class KeyboardTest(CanvasTestCase):
 
     def test_ctrl_combinations_win_over_tool_keys(self):
         key(self.c, Qt.Key.Key_P)
-        with mock.patch.object(Canvas, "screenshot") as shot:
+        with mock.patch.object(self.c.capture, "screenshot") as shot:
             key(self.c, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
         shot.assert_called_once()
         self.assertEqual(self.c.tool, "pen")  # Ctrl+S akıllı kalemi seçmez

@@ -79,3 +79,28 @@ def cut_polyline(points, center: Point, radius: float) -> list[list[Point]] | No
     if not touched:
         return None
     return [p for p in parts if sum(dist(p[i], p[i + 1]) for i in range(len(p) - 1)) >= MIN_PIECE]
+
+
+SNAP_ANGLE = math.pi / 4     # Shift ile çizgi 45°'nin katlarına oturur
+
+
+def shape_points(tool: str, start: Point, end: Point, constrain: bool) -> tuple[str, tuple[Point, ...]]:
+    """Şekil aracıyla sürüklenen alandan çizilecek şekli hesaplar.
+
+    ``constrain`` (Shift): çizgi/ok 45°'nin katlarına, diğerleri kare/daireye oturur.
+    Dönüş: (şekil türü, noktalar) – üçgen "polygon" olarak döner.
+    """
+    (x1, y1), (x2, y2) = start, end
+    if constrain:
+        if tool in ("line", "arrow"):
+            ang = round(math.atan2(y2 - y1, x2 - x1) / SNAP_ANGLE) * SNAP_ANGLE
+            length = math.hypot(x2 - x1, y2 - y1)
+            x2, y2 = x1 + length * math.cos(ang), y1 + length * math.sin(ang)
+        else:
+            side = max(abs(x2 - x1), abs(y2 - y1))
+            x2 = x1 + math.copysign(side, (x2 - x1) or 1)
+            y2 = y1 + math.copysign(side, (y2 - y1) or 1)
+    if tool == "triangle":  # aşağı sürüklenince tepe üstte, yukarı sürüklenince altta
+        apex_y, base_y = (min(y1, y2), max(y1, y2)) if y2 >= y1 else (max(y1, y2), min(y1, y2))
+        return "polygon", ((x1 + (x2 - x1) / 2, apex_y), (max(x1, x2), base_y), (min(x1, x2), base_y))
+    return tool, ((x1, y1), (x2, y2))

@@ -8,7 +8,7 @@ import re
 import stat
 from pathlib import Path
 
-from .model import BOARDS
+from .tools import TOOL_IDS
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "abdi-kalem"
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "abdi-kalem"
@@ -30,6 +30,7 @@ def runtime_dir() -> Path:
     os.chmod(d, 0o700)
     return d
 
+
 PALETTE = [
     "#E53935", "#FB8C00", "#FDD835", "#43A047", "#00BFA5", "#1E88E5", "#3949AB", "#8E24AA",
     "#D81B60", "#FF80AB", "#6D4C41", "#FFFFFF", "#BDBDBD", "#757575", "#212121", "#000000",
@@ -42,8 +43,6 @@ DEFAULTS = {
     "fill": False,
     "fade_secs": 3,
     "eraser_mode": "parca",      # "parca" | "nesne"
-    "board": "seffaf",
-    "last_shape": "rect",
     "toolbar_pos": None,         # [merkez_x / W, üst_y / H]
     "bubble_pos": None,
     "collapsed": False,
@@ -57,8 +56,6 @@ WIDTH_RANGES = {
 }
 
 
-KNOWN_TOOLS = ("pen", "highlighter", "smart", "fade", "laser", "line", "arrow", "rect", "ellipse",
-               "triangle", "text", "eraser", "spot")
 ERASER_MODES = ("parca", "nesne")
 FADE_RANGE = (1, 15)
 SPOT_RANGE = (50, 600)
@@ -93,15 +90,11 @@ def sanitize(key: str, value):
         src = value if isinstance(value, dict) else {}
         return {k: _num(src.get(k), d[k], *WIDTH_RANGES[k]) for k in d}
     if key == "tool":
-        return value if value in KNOWN_TOOLS else d
+        return value if value in TOOL_IDS else d
     if key == "color":
         return value.upper() if isinstance(value, str) and _HEX_COLOR.match(value) else d
-    if key == "board":
-        return value if value in BOARDS else d
     if key == "eraser_mode":
         return value if value in ERASER_MODES else d
-    if key == "last_shape":
-        return value if value in KNOWN_TOOLS else d
     if key == "fade_secs":
         return int(_num(value, d, *FADE_RANGE))
     if key == "spot_radius":

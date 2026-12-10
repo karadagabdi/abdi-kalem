@@ -53,8 +53,34 @@ Tüm kısayollar için çizim modunda **F1**'e basın.
 
 `abdi-kalem [--gecis | --ciz | --fare | --goster | --arka-plan | --kapat]`
 
+Bozuk bir oturum dosyası uygulamayı çökertmez. Okunamayan öğeler atlanır ve dosyanın bir kopyası
+`oturum.bozuk-<tarih>.json` adıyla saklanır.
+
+## Proje yapısı
+
+| Dosya | Görevi |
+|---|---|
+| `abdi_kalem/app.py` | Komut satırı, tek örnek kilidi (`flock`), komut soketi |
+| `abdi_kalem/canvas.py` | Tam ekran katman: çizim/fare modu, araç olayları, belge komutları |
+| `abdi_kalem/tools.py` | Araç tablosu: kısayol, simge, kalınlık, imleç (tek kaynak) |
+| `abdi_kalem/model.py` | Çizim öğeleri, sayfalar, geri al, oturum kaydı ve doğrulama |
+| `abdi_kalem/render.py` | Öğeleri ve tahtaları çizme, silgi isabet testi |
+| `abdi_kalem/overlays.py` | Lazer izi, spot ışığı, perde, bildirimler |
+| `abdi_kalem/capture.py` | Ekran görüntüsü (spectacle) ve PNG kaydı |
+| `abdi_kalem/toolbar.py` / `panels.py` / `widgets.py` | Araç çubuğu, açılır paneller, ortak düğmeler |
+| `abdi_kalem/recognize.py` | Akıllı kalem şekil tanıma (Qt'siz) |
+| `abdi_kalem/geometry.py` | Parça silgi ve şekil hesapları (Qt'siz) |
+| `abdi_kalem/layershell.py` | KDE layer-shell-qt için ctypes köprüsü |
+| `abdi_kalem/settings.py` / `theme.py` | Doğrulanan ayarlar, renkler ve stil |
+
+Yeni bir araç eklemek için `tools.py`'ye bir satır ve `icons.py`'ye bir simge ekleyin; çizim
+davranışını da `canvas.py` içinde yazın. Araç çubuğu, klavye kısayolu ve yardım metni tablodan üretilir.
+
 ## Testler
 
+Testler Qt'nin ekransız modunda ve geçici klasörlerde çalışır. Ekranınıza, ayarlarınıza ve
+çizimlerinize dokunmazlar.
+
 ```sh
-python3 tests/test_recognize.py
+python3 -m unittest discover -s tests -t .
 ```
