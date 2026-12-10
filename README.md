@@ -84,3 +84,7 @@ Testler Qt'nin ekransız modunda ve geçici klasörlerde çalışır. Ekranını
 ```sh
 python3 -m unittest discover -s tests -t .
 ```
+
+## Lisans
+
+MIT – ayrıntılar için [LICENSE](LICENSE) dosyasına bakın.
