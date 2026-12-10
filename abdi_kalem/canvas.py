@@ -24,6 +24,7 @@ FADE_OUT = 0.7          # kaybolan kalem: solma süresi (sn)
 TRAIL_LIFE = 0.55       # lazer izi ömrü (sn)
 HOLD_TO_SHAPE = 0.55    # kalemde bekleyince şekle dönüşme (sn)
 LASER = QColor("#FF2D2D")
+SHOT_TIMEOUT_MS = 10_000  # spectacle bu sürede bitmezse vazgeç
 
 
 def _k(name: str) -> int:
@@ -122,6 +123,10 @@ class Canvas(QWidget):
         self.trail: list = []       # (x, y, t)
         self.toasts: list = []
         self.text_edit: TextEditor | None = None
+        self._erase_page = None     # silginin başladığı sayfa (geri alma tutarlılığı)
+        self._capturing = False     # ekran görüntüsü sürüyor mu
+        self._hidden_ui: list = []
+        self._shot_proc: QProcess | None = None
 
         self.anim = QTimer(self)
         self.anim.setInterval(16)
@@ -287,8 +292,7 @@ class Canvas(QWidget):
         k = self.width_key()
         if k is None:
             return
-        lo, hi = WIDTH_RANGES[k]
-        self.s["widths"][k] = float(max(lo, min(hi, v)))
+        self.s.set_width(k, v)
         if self.text_edit and k == "text":
             self.text_edit.size_px = self.s["widths"][k]
             self.text_edit.apply_style()
@@ -499,24 +503,28 @@ class Canvas(QWidget):
         self.doc.page.add(item)
         self.doc.dirty = True
         if self.cache is not None:
-            p = QPainter(self.cache)
-            p.setRenderHint(QPainter.RenderHint.Antialiasing)
-            render.draw_item(p, item)
-            p.end()
+            with render.painting(self.cache) as p:
+                render.draw_item(p, item)
         self.update(render.item_bounds(item).toAlignedRect())
         self.toolbar.sync()
 
-    def undo(self):
+    def _finish_pending(self):
+        """Sayfa değişmeden önce yarım kalan yazı/çizim/silgiyi tamamlar."""
         self.commit_text()
+        self._cancel_live()
+
+    def undo(self):
+        self._finish_pending()
         if self.doc.page.do_undo():
             self._page_changed()
 
     def redo(self):
+        self._finish_pending()
         if self.doc.page.do_redo():
             self._page_changed()
 
     def clear_page(self):
-        self.commit_text()
+        self._finish_pending()
         self.fading.clear()
         if self.doc.page.clear():
             self._page_changed()
@@ -529,6 +537,7 @@ class Canvas(QWidget):
         self.toast("Çizimler gösteriliyor" if self.drawings_visible else "Çizimler gizlendi")
 
     def _switch_board(self, b):
+        self._finish_pending()
         self.doc.board = b
         self.s["board"] = b
         self.fading.clear()
@@ -559,20 +568,21 @@ class Canvas(QWidget):
         self.set_board(BOARDS[(i + 1) % len(BOARDS)])
 
     def go_page(self, d: int):
-        self.commit_text()
+        self._finish_pending()
         if self.doc.go_page(d):
             self._page_changed(switched=True)
             i, n = self.doc.page_info()
             self.toast(f"Sayfa {i} / {n}")
 
     def new_page(self):
-        self.commit_text()
+        self._finish_pending()
         self.doc.new_page()
         self._page_changed(switched=True)
         i, n = self.doc.page_info()
         self.toast(f"Yeni sayfa {i} / {n}")
 
     def delete_page(self):
+        self._finish_pending()
         if self.doc.delete_page():
             self._page_changed(switched=True)
             i, n = self.doc.page_info()
@@ -604,11 +614,9 @@ class Canvas(QWidget):
         pm = QPixmap(max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)))
         pm.setDevicePixelRatio(dpr)
         pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        for it in self.doc.page.items:
-            render.draw_item(p, it)
-        p.end()
+        with render.painting(pm) as p:
+            for it in self.doc.page.items:
+                render.draw_item(p, it)
         self.cache = pm
 
     def resizeEvent(self, e):
@@ -656,7 +664,7 @@ class Canvas(QWidget):
             self._paint_laser(p)
             if self.tool == "spot" and self.cursor_pos is not None:
                 self._paint_spot(p, full)
-        if self.curtain_y is not None:
+        if self.curtain_y is not None and self.mode == "draw":  # fare modunda ekranı kapatmasın
             self._paint_curtain(p, full)
         if self.mode == "draw" and self.doc.board == "seffaf" and not self.capture_hidden:
             pen = QPen(QColor(91, 140, 255, 150), 3)
@@ -917,7 +925,7 @@ class Canvas(QWidget):
             return
         d = 1 if e.angleDelta().y() > 0 else -1
         if self.tool == "spot":
-            self.s["spot_radius"] = max(50, min(600, self.s["spot_radius"] + d * 15))
+            self.s.set("spot_radius", self.s["spot_radius"] + d * 15)
             self.update()
         else:
             self._nudge_width(d)
@@ -1005,7 +1013,8 @@ class Canvas(QWidget):
 
     def _begin_erase(self, pos: QPointF):
         self.erasing = True
-        self.doc.page.begin_edit()
+        self._erase_page = self.doc.page
+        self._erase_page.begin_edit()
         self.erase_last = pos
         self._erase_at(pos)
 
@@ -1057,7 +1066,9 @@ class Canvas(QWidget):
     def _end_erase(self):
         self.erasing = False
         self.erase_last = None
-        self.doc.page.end_edit()
+        if self._erase_page is not None:
+            self._erase_page.end_edit()
+            self._erase_page = None
         self.toolbar.sync()
         self.update()
 
@@ -1158,18 +1169,21 @@ class Canvas(QWidget):
     def _set_capture_hidden(self, hidden: bool):
         self.capture_hidden = hidden
         if hidden:
-            self._hidden_ui = self._ui_widgets() + ([self.hint] if self.hint.isVisible() else [])
+            self.hide_hint()
+            self._hidden_ui = self._ui_widgets()
             for w in self._hidden_ui:
                 w.hide()
             self.toasts.clear()
         else:
-            for w in getattr(self, "_hidden_ui", []):
-                if w is not self.hint:
-                    w.show()
+            for w in self._hidden_ui:
+                w.show()
             self._hidden_ui = []
         self.update()
 
     def screenshot(self):
+        if self._capturing:  # önceki çekim bitmeden ikinci çağrı yok sayılır
+            return
+        self._capturing = True
         self.commit_text()
         path = self._pictures_dir() / time.strftime("ekran_%Y-%m-%d_%H-%M-%S.png")
         spectacle = shutil.which("spectacle")
@@ -1184,12 +1198,18 @@ class Canvas(QWidget):
             proc.errorOccurred.connect(lambda _e: self._shot_done(path, False))
             proc.start(spectacle, ["-b", "-n", "-f", "-o", str(path)])
             self._shot_proc = proc
+            QTimer.singleShot(SHOT_TIMEOUT_MS, lambda: self._shot_done(path, False))
         QTimer.singleShot(220, run)
 
     def _shot_done(self, path: Path, ok: bool):
-        if getattr(self, "_shot_handled", None) == path:
+        if not self._capturing:  # zaman aşımı ve bitiş sinyalinden yalnızca ilki işlenir
             return
-        self._shot_handled = path
+        self._capturing = False
+        proc, self._shot_proc = self._shot_proc, None
+        if proc is not None:
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                proc.kill()
+            proc.deleteLater()
         self._set_capture_hidden(False)
         if not ok:  # yedek: yalnızca çizimleri kaydet
             self.render_image().save(str(path))
@@ -1202,12 +1222,10 @@ class Canvas(QWidget):
         img = QImage(int(self.width() * dpr), int(self.height() * dpr), QImage.Format.Format_ARGB32_Premultiplied)
         img.setDevicePixelRatio(dpr)
         img.fill(Qt.GlobalColor.transparent)
-        p = QPainter(img)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        render.draw_board(p, self.doc.board, QRectF(self.rect()))
-        for it in self.doc.page.items:
-            render.draw_item(p, it)
-        p.end()
+        with render.painting(img) as p:
+            render.draw_board(p, self.doc.board, QRectF(self.rect()))
+            for it in self.doc.page.items:
+                render.draw_item(p, it)
         return img
 
     def export_png(self):

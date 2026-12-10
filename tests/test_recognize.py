@@ -1,7 +1,8 @@
-"""Akıllı kalem şekil tanıma testleri: python3 tests/test_recognize.py"""
+"""Akıllı kalem şekil tanıma: titrek elle çizilmiş şekiller doğru tanınmalı."""
 import math
 import random
 import sys
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -49,7 +50,7 @@ def rot(pts, ang, c):
     return [(c[0] + (x - c[0]) * co - (y - c[1]) * s, c[1] + (x - c[0]) * s + (y - c[1]) * co) for x, y in pts]
 
 
-def main():
+def run_cases():
     rnd = random.Random(7)
     cases = []
     for k in range(12):
@@ -89,11 +90,18 @@ def main():
         tally[want][1] += 1
         if not ok:
             fails += 1
-    for want, (ok, n) in tally.items():
-        print(f"{str(want):12s} {ok}/{n}")
-    print("hata:", fails, "/", len(cases))
-    return 0 if fails <= len(cases) * 0.04 else 1
+    return fails, len(cases), tally
+
+
+class RecognizeTest(unittest.TestCase):
+    def test_noisy_hand_drawn_shapes(self):
+        fails, total, tally = run_cases()
+        self.assertLessEqual(fails, total * 0.04, tally)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    fails, total, tally = run_cases()
+    for want, (ok, n) in tally.items():
+        print(f"{str(want):12s} {ok}/{n}")
+    print("hata:", fails, "/", total)
+    sys.exit(0 if fails <= total * 0.04 else 1)

@@ -3,16 +3,33 @@ from __future__ import annotations
 
 import math
 import weakref
+from contextlib import contextmanager
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QPainter, QPainterPath,
                          QPainterPathStroker, QPen, QPolygonF)
 
+from . import geometry
 from .model import Shape, Stroke, Text
 
 HIGHLIGHT_ALPHA = 0.38
 FILL_ALPHA = 0.28
 TEXT_FLAGS = (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop).value
+
+@contextmanager
+def painting(device, antialias: bool = True):
+    """QPainter'ı her durumda (istisna olsa bile) kapatır.
+
+    Açık kalan bir QPainter'ın cihazı yok edilirse Qt süreci çökertir.
+    """
+    p = QPainter(device)
+    try:
+        if antialias:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        yield p
+    finally:
+        p.end()
+
 
 _paths: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 _bounds: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
@@ -153,22 +170,13 @@ def draw_item(p: QPainter, item, opacity: float = 1.0):
 
 
 # ------------------------------------------------------------------- silgi
-def _seg_dist(px, py, ax, ay, bx, by) -> float:
-    dx, dy = bx - ax, by - ay
-    l2 = dx * dx + dy * dy
-    if l2 == 0:
-        return math.hypot(px - ax, py - ay)
-    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / l2))
-    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
-
-
 def item_hit(item, x: float, y: float, r: float) -> bool:
     if isinstance(item, Stroke):
         lim = r + item.width / 2
         pts = item.points
         if len(pts) == 1:
-            return math.hypot(pts[0][0] - x, pts[0][1] - y) <= lim
-        return any(_seg_dist(x, y, *pts[i], *pts[i + 1]) <= lim for i in range(len(pts) - 1))
+            return geometry.dist(pts[0], (x, y)) <= lim
+        return any(geometry.seg_dist((x, y), pts[i], pts[i + 1]) <= lim for i in range(len(pts) - 1))
     if isinstance(item, Shape):
         path = item_path(item)
         st = QPainterPathStroker()
@@ -190,29 +198,9 @@ def erase_stroke(item: Stroke, x: float, y: float, r: float):
 
     Değişiklik yoksa None, varsa kalan parçaların listesini döndürür.
     """
-    lim = r + item.width / 2
-    pts = item.points
-    inside = [math.hypot(px - x, py - y) <= lim for px, py in pts]
-    cut_after = [False] * len(pts)  # i ile i+1 arası kesilsin mi
-    for i in range(len(pts) - 1):
-        if not inside[i] and not inside[i + 1] and _seg_dist(x, y, *pts[i], *pts[i + 1]) <= lim:
-            cut_after[i] = True
-    if not any(inside) and not any(cut_after):
+    parts = geometry.cut_polyline(item.points, (x, y), r + item.width / 2)
+    if parts is None:
         return None
-    parts, cur = [], []
-    for i, p in enumerate(pts):
-        if inside[i]:
-            if len(cur) >= 2:
-                parts.append(cur)
-            cur = []
-            continue
-        cur.append(p)
-        if cut_after[i]:
-            if len(cur) >= 2:
-                parts.append(cur)
-            cur = []
-    if len(cur) >= 2:
-        parts.append(cur)
     return [Stroke(item.kind, tuple(seg), item.color, item.width) for seg in parts]
 
 
