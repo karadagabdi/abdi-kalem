@@ -169,7 +169,7 @@ class Toolbar(QFrame):
             self._tool_button(tool_id)
         self._separator()
         self.shapes = self._button("shapes", "Şekiller", lambda: self._flyout("shapes", self.shapes), True)
-        for tool_id in ("text", "eraser"):
+        for tool_id in tools.EDIT_TOOLS:
             self._tool_button(tool_id)
         self._separator()
 

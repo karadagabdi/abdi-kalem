@@ -19,6 +19,9 @@ from .widgets import HintMixin, IconButton, add_shadow, row_button, section_titl
 
 ERASER_LABELS = {"parca": "Parça silgi", "nesne": "Nesne silgisi"}
 PREVIEW_MAX_WIDTH = 30       # önizlemede çizgi en fazla bu kalınlıkta gösterilir
+PREVIEW_MAX_TEXT = 34        # … yazı en fazla bu boyutta
+PREVIEW_MAX_ERASER = 40      # … silgi dairesi en fazla bu çapta
+WAVE_MARGIN, WAVE_POINTS, WAVE_AMPLITUDE = 18, 40, 9   # örnek dalga çizgisi
 SWATCHES_PER_ROW = 8
 HUE_SATURATION, HUE_VALUE = 220, 245
 
@@ -107,12 +110,14 @@ class StrokePreview(QWidget):
             if c.tool == "eraser":
                 self._paint_eraser(p, area, width)
             elif c.tool == "text":
-                p.setFont(render.text_font(min(width, 34)))
+                p.setFont(render.text_font(min(width, PREVIEW_MAX_TEXT)))
                 p.setPen(QColor(c.color))
                 p.drawText(area, Qt.AlignmentFlag.AlignCenter, "Abdi Kalem")
             else:
-                wave = [(18 + i * (area.width() - 36) / 40, area.center().y() + math.sin(i / 40 * math.tau) * 9)
-                        for i in range(41)]
+                span = area.width() - 2 * WAVE_MARGIN
+                wave = [(WAVE_MARGIN + i * span / WAVE_POINTS,
+                         area.center().y() + math.sin(i / WAVE_POINTS * math.tau) * WAVE_AMPLITUDE)
+                        for i in range(WAVE_POINTS + 1)]
                 kind = "highlighter" if c.tool == "highlighter" else "pen"
                 render.draw_points(p, wave, c.color, min(width, PREVIEW_MAX_WIDTH), kind)
 
@@ -120,7 +125,7 @@ class StrokePreview(QWidget):
     def _paint_eraser(p: QPainter, area: QRectF, width: float):
         p.setPen(QPen(QColor("#8A91A0"), 1.5, Qt.PenStyle.DashLine))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        d = min(width, 40)
+        d = min(width, PREVIEW_MAX_ERASER)
         p.drawEllipse(area.center(), d / 2, d / 2)
 
 

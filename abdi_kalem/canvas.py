@@ -41,6 +41,10 @@ SPOT_STEP = 15
 CURSOR_MAX_DOT = 72
 CURSOR_MAX_RING = 200
 SHAPE_LABEL_LIFE = 0.9
+CURTAIN_MIN_VISIBLE = 8.0    # perde en aşağıda bile bu kadar görünür kalır (px)
+PREVIEW_PAD = 4              # şekil önizlemesinin yeniden çizim payı (px)
+ERASE_STEP = 0.5             # hızlı silgi hareketinde ara adım: yarıçapın bu oranı
+ERASE_MIN_STEP = 2.0
 
 K = Qt.Key
 
@@ -189,6 +193,10 @@ class Canvas(QWidget):
         for w in (self.toolbar, self.bubble, self.help):
             w.installEventFilter(self)
 
+        self._build_command_maps()
+
+    def _build_command_maps(self):
+        """IPC komutları ve klavye kısayolları (öncelik sırası keyPressEvent'te)."""
         self._commands = {
             "toggle": self.toggle_mode, "draw": lambda: self.set_mode("draw"),
             "pass": lambda: self.set_mode("pass"), "show": self.expand, "quit": self.quit_app,
@@ -199,12 +207,16 @@ class Canvas(QWidget):
             _key(K.Key_Delete): self.clear_page,
             _key(K.Key_PageDown): lambda: self.go_page(1),
             _key(K.Key_PageUp): lambda: self.go_page(-1),
-            _key(K.Key_F1): self.toggle_help, _key(K.Key_Question): self.toggle_help,
-            _key(K.Key_Plus): lambda: self._nudge_width(1), _key(K.Key_Equal): lambda: self._nudge_width(1),
-            _key(K.Key_Asterisk): lambda: self._nudge_width(1),
-            _key(K.Key_Minus): lambda: self._nudge_width(-1), _key(K.Key_Underscore): lambda: self._nudge_width(-1),
-            _key(K.Key_G): self.toggle_visible, _key(K.Key_B): self.cycle_board, _key(K.Key_K): self.toggle_curtain,
+            _key(K.Key_G): self.toggle_visible,
+            _key(K.Key_B): self.cycle_board,
+            _key(K.Key_K): self.toggle_curtain,
         }
+        for k in (K.Key_F1, K.Key_Question):
+            self._plain_keys[_key(k)] = self.toggle_help
+        for k in (K.Key_Plus, K.Key_Equal, K.Key_Asterisk):
+            self._plain_keys[_key(k)] = lambda: self._nudge_width(1)
+        for k in (K.Key_Minus, K.Key_Underscore):
+            self._plain_keys[_key(k)] = lambda: self._nudge_width(-1)
 
     def _timer(self, interval: int, slot, single: bool = False) -> QTimer:
         t = QTimer(self)
@@ -893,7 +905,7 @@ class Canvas(QWidget):
 
     def _drag_curtain(self, pos: QPointF):
         prev = self.curtain_y
-        self.curtain_y = max(0.0, min(self.height() - 8.0, pos.y() - self._curtain_drag))
+        self.curtain_y = max(0.0, min(self.height() - CURTAIN_MIN_VISIBLE, pos.y() - self._curtain_drag))
         top = min(prev, self.curtain_y)
         self.update(QRect(0, int(top) - 2, self.width(),
                           int(abs(prev - self.curtain_y)) + overlays.CURTAIN_HANDLE_H * 2))
@@ -976,9 +988,10 @@ class Canvas(QWidget):
     def _preview_bounds(self) -> QRect:
         shape = self._preview_shape()
         if shape is None:
-            p = self._shape_start or QPointF()
-            return QRect(int(p.x()) - 4, int(p.y()) - 4, 8, 8)
-        return render.item_bounds(shape).toAlignedRect().adjusted(-2, -2, 2, 2)
+            p = (self._shape_start or QPointF()).toPoint()
+            return QRect(p.x() - PREVIEW_PAD, p.y() - PREVIEW_PAD, 2 * PREVIEW_PAD, 2 * PREVIEW_PAD)
+        pad = PREVIEW_PAD // 2
+        return render.item_bounds(shape).toAlignedRect().adjusted(-pad, -pad, pad, pad)
 
     def _finish_shape(self):
         item = self._preview_shape()
@@ -1001,13 +1014,14 @@ class Canvas(QWidget):
     def _erase_to(self, pos: QPointF):
         start = self._erase_last or pos
         r = self._eraser_radius()
-        steps = max(1, int(math.hypot(pos.x() - start.x(), pos.y() - start.y()) / max(2.0, r * 0.5)))
+        step = max(ERASE_MIN_STEP, r * ERASE_STEP)  # hızlı harekette aradaki çizgiler atlanmasın
+        steps = max(1, int(math.hypot(pos.x() - start.x(), pos.y() - start.y()) / step))
         for i in range(1, steps + 1):
             t = i / steps
             self._erase_at(QPointF(start.x() + (pos.x() - start.x()) * t, start.y() + (pos.y() - start.y()) * t))
         self._erase_last = pos
         if self.tool != "eraser":  # sağ tık silgisinin halkasını yeniden çiz
-            m = r + 4
+            m = r + PREVIEW_PAD
             self.update(QRectF(start.x() - m, start.y() - m, 2 * m, 2 * m).toAlignedRect()
                         .united(QRectF(pos.x() - m, pos.y() - m, 2 * m, 2 * m).toAlignedRect()))
 

@@ -19,8 +19,10 @@ MIN_POINT_GAP = 0.5          # bundan yakın ardışık noktalar tek sayılır (
 MIN_DIAGONAL = 14            # bundan küçük çizimler tanınmaz (px)
 LINE_MIN_LENGTH = 20         # düz çizgi için en kısa uç-uç uzaklık (px)
 LINE_MAX_DEVIATION = 0.07    # düz çizgiden en çok sapma (uzunluğa oran)
+LINE_MIN_TOLERANCE = 5.0     # kısa çizgilerde sapma toleransı en az bu kadar (px)
 LINE_MAX_WIGGLE = 1.25       # yol uzunluğu / uç-uç uzaklık sınırı
 CLOSE_GAP = 0.22             # uçlar arası boşluk / köşegen → "kapalı" sayılır
+CLOSE_GAP_MIN = 15           # küçük şekillerde kapalılık toleransı en az bu kadar (px)
 CLOSED_MIN_PERIMETER = 1.8   # kapalı şeklin çevresi / köşegen
 RING_SAMPLES = 64            # kapalı şekil bu kadar eşit noktaya bölünür
 CORNER_EPS = 0.035           # köşe bulma (RDP) hassasiyeti: çevreye oran
@@ -249,10 +251,10 @@ def recognize(points) -> dict | None:
     # Düz çizgi
     if chord >= LINE_MIN_LENGTH:
         dev = max(seg_dist(p, a, b) for p in pts)
-        if dev < max(5.0, LINE_MAX_DEVIATION * chord) and total < chord * LINE_MAX_WIGGLE:
+        if dev < max(LINE_MIN_TOLERANCE, LINE_MAX_DEVIATION * chord) and total < chord * LINE_MAX_WIGGLE:
             return {"kind": "line", "points": _snap_line(a, b), "label": "Çizgi"}
 
-    closed = chord < max(CLOSE_GAP * diag, 15) and total > CLOSED_MIN_PERIMETER * diag
+    closed = chord < max(CLOSE_GAP * diag, CLOSE_GAP_MIN) and total > CLOSED_MIN_PERIMETER * diag
     if not closed:
         return None
 

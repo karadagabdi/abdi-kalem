@@ -55,6 +55,7 @@ class ScreenshotTest(CanvasTestCase):
             self.assertFalse(self.c.toolbar.isVisible())
             process(0.4)
         self.assertFalse(self.c.capture.busy)
+        self.assertFalse(self.c.capture._timeout.isActive())  # bir sonraki çekimi öldüremez
         self.assertTrue(self.c.toolbar.isVisible())
         self.assertFalse(self.c.capture_hidden)
 

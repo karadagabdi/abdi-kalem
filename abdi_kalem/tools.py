@@ -49,7 +49,8 @@ TOOLS_BY_ID = {t.id: t for t in TOOLS}
 TOOL_IDS = tuple(TOOLS_BY_ID)
 FREEHAND = tuple(t.id for t in TOOLS if t.group == "freehand")
 SHAPE_TOOLS = tuple(t.id for t in TOOLS if t.group == "shape")
-TOOLBAR_PENS = FREEHAND + ("laser",)
+TOOLBAR_PENS = tuple(t.id for t in TOOLS if t.group in ("freehand", "pointer"))
+EDIT_TOOLS = tuple(t.id for t in TOOLS if t.group == "edit")
 
 
 def tool(tool_id: str) -> ToolSpec:
